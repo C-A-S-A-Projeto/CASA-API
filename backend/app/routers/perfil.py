@@ -15,8 +15,28 @@ def meu_perfil(u: dict = Depends(usuario_atual), db=Depends(get_db)):
     ref = db.collection("usuarios").document(u["uid"])
     snap = ref.get()
     if not snap.exists:
-        ref.set({"nome": u.get("nome") or (u["email"] or "").split("@")[0], "email": u["email"], "criado_em": agora_iso(), **PADRAO})
+        ref.set({
+            "id": u["uid"],
+            "nome": u.get("nome") or (u["email"] or "").split("@")[0],
+            "email": u["email"],
+            "criado_em": agora_iso(),
+            "dispositivosVinculados": [],
+            **PADRAO,
+        })
         snap = ref.get()
+    else:
+        atual = snap.to_dict() or {}
+        faltantes = {k: v for k, v in {
+            "id": u["uid"],
+            "nome": atual.get("nome") or u.get("nome") or (u["email"] or "").split("@")[0],
+            "email": atual.get("email") or u["email"],
+            "criado_em": atual.get("criado_em") or agora_iso(),
+            "dispositivosVinculados": atual.get("dispositivosVinculados", []),
+            **PADRAO,
+        }.items() if k not in atual}
+        if faltantes:
+            ref.set(faltantes, merge=True)
+            snap = ref.get()
     return {"uid": u["uid"], **snap.to_dict()}
 
 
@@ -52,6 +72,6 @@ def excluir(u: dict = Depends(usuario_atual), db=Depends(get_db), fb=Depends(get
         d.reference.delete()
     from .. import storage
     for m in db.collection("usuarios").document(uid).collection("midias").stream():
-        storage.remover(m.to_dict()["arquivo"])
+        storage.remover(m.to_dict()["arquivo"], db=db)
     db.recursive_delete(db.collection("usuarios").document(uid))  # categorias, histórico etc.
     fb.delete_user(uid)

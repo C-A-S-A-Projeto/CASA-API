@@ -1,4 +1,4 @@
-"""Imagens (pictogramas) e áudios dos botões. Arquivos em disco; metadados em usuarios/{uid}/midias."""
+"""Imagens (pictogramas) e áudios dos botões. Metadados em usuarios/{uid}/midias e binários em arquivos_midia no Firestore (com cache em disco)."""
 import uuid
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile
@@ -43,7 +43,7 @@ def enviar(arquivo: UploadFile = File(...), tipo: str | None = Form(default=None
             raise erro(413, "arquivo_grande", f"A imagem excede {settings.max_imagem_mb} MB.")
         dados, mime, ext, tipo_final = storage.processar_imagem(dados), "image/jpeg", ".jpg", "imagem"
 
-    nome_disco, sha = storage.salvar(dados, ext)
+    nome_disco, sha = storage.salvar(dados, ext, db=db)
     nome = (arquivo.filename or f"arquivo{ext}").replace("\\", "/").split("/")[-1][:255]
     mid = uuid.uuid4().hex[:16]
     meta = {"tipo": tipo_final, "nome_original": nome, "arquivo": nome_disco, "mime": mime,
@@ -64,7 +64,7 @@ def baixar(mid: str, u=Depends(usuario_atual), db=Depends(get_db)):
     if not snap.exists:
         raise erro(404, "nao_encontrado", "Arquivo não encontrado.")
     m = snap.to_dict()
-    return FileResponse(storage.caminho(m["arquivo"]), media_type=m["mime"], filename=m["nome_original"],
+    return FileResponse(storage.garantir_arquivo(m["arquivo"], db=db), media_type=m["mime"], filename=m["nome_original"],
                         content_disposition_type="inline", headers={"X-Content-Type-Options": "nosniff"})
 
 
@@ -83,6 +83,6 @@ def excluir(mid: str, u=Depends(usuario_atual), db=Depends(get_db)):
                 b["audio_id"], b["audio"], mudou = None, None, True
         if mudou:
             s.reference.update({"botoes": botoes})
-    storage.remover(snap.to_dict()["arquivo"])
+    storage.remover(snap.to_dict()["arquivo"], db=db)
     ref.delete()
     bump_dispositivos(db, u["uid"])

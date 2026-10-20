@@ -25,7 +25,11 @@ def erro(status: int, codigo: str, mensagem: str):
     return HTTPException(status, {"codigo": codigo, "mensagem": mensagem})
 
 
-def usuario_atual(cred: HTTPAuthorizationCredentials | None = Depends(_bearer), fb=Depends(get_auth)) -> dict:
+def usuario_atual(
+    cred: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    fb=Depends(get_auth),
+    db=Depends(get_db),
+) -> dict:
     """Retorna {uid, email, email_verified} a partir do ID token do Firebase."""
     if not cred:
         raise erro(401, "nao_autenticado", "Faça login para continuar.")
@@ -34,9 +38,19 @@ def usuario_atual(cred: HTTPAuthorizationCredentials | None = Depends(_bearer), 
     except Exception:
         raise erro(401, "token_invalido", "Sessão inválida ou expirada. Faça login novamente.")
     if settings.require_email_verified and not c.get("email_verified"):
-        raise erro(403, "email_nao_verificado", "Confirme seu e-mail (link enviado pelo Firebase) para continuar.")
-    return {"uid": c["uid"], "email": c.get("email"), "email_verified": c.get("email_verified", False),
-            "nome": c.get("name")}
+        # Se a conta foi criada pelo app mobile (que grava direto em usuarios/{uid}), valida automaticamente
+        if db.collection("usuarios").document(c["uid"]).get().exists:
+            if hasattr(fb, "marcar_email_verificado"):
+                fb.marcar_email_verificado(c["uid"])
+            c["email_verified"] = True
+        else:
+            raise erro(403, "email_nao_verificado", "Confirme seu e-mail (link enviado pelo Firebase) para continuar.")
+    return {
+        "uid": c["uid"],
+        "email": c.get("email"),
+        "email_verified": c.get("email_verified", False),
+        "nome": c.get("name"),
+    }
 
 
 def dispositivo_atual(x_device_token: str | None = Header(default=None), db=Depends(get_db)):

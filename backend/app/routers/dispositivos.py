@@ -36,6 +36,15 @@ def _meu(db, uid, mac):
     return ref
 
 
+def _sincronizar_vinculos_usuario(db, uid: str):
+    """Sincroniza a lista dispositivosVinculados em usuarios/{uid} para compatibilidade com o FRONT-MOBILE."""
+    ref_u = db.collection("usuarios").document(uid)
+    snap_u = ref_u.get()
+    if snap_u.exists:
+        macs = [d.to_dict().get("mac") for d in db.collection("dispositivos").where(filter=filtro("owner_uid", uid)).stream()]
+        ref_u.set({"dispositivosVinculados": [m for m in macs if m]}, merge=True)
+
+
 # ───────────── app do responsável ─────────────
 @router.post("/dispositivos", status_code=201, summary="Pareia um ESP32 pelo MAC; devolve o device_token UMA vez")
 def parear(dados: DispositivoIn, u=Depends(usuario_atual), db=Depends(get_db)):
@@ -43,10 +52,29 @@ def parear(dados: DispositivoIn, u=Depends(usuario_atual), db=Depends(get_db)):
     if ref.get().exists:
         raise erro(409, "dispositivo_ja_pareado", "Este dispositivo já está pareado a uma conta.")
     token, token_hash = novo_token_dispositivo()
-    doc = {"mac": dados.mac, "owner_uid": u["uid"], "token_hash": token_hash, "nome": dados.nome or "ESP32 - C.A.S.A.",
-           "nome_paciente": dados.nome_paciente, "modo": "casa", "volume": 70, "brilho_leds": 70, "brilho_telas": 80,
-           "tempo_inatividade_s": 60, "config_versao": 1, "criado_em": agora_iso()}
+    nome_disp = dados.nome or "ESP32 - C.A.S.A."
+    doc = {
+        "mac": dados.mac,
+        "owner_uid": u["uid"],
+        "token_hash": token_hash,
+        "nome": nome_disp,
+        "nome_paciente": dados.nome_paciente,
+        "modo": "casa",
+        "volume": 70,
+        "brilho_leds": 70,
+        "brilho_telas": 80,
+        "tempo_inatividade_s": 60,
+        "config_versao": 1,
+        "criado_em": agora_iso(),
+        # Campos compatíveis com o modelo Dispositivo do FRONT-MOBILE no Firestore
+        "id": dados.mac,
+        "macAddress": dados.mac,
+        "idUsuarioDono": u["uid"],
+        "statusOnline": False,
+        "nivelBateria": 100,
+    }
     ref.set(doc)
+    _sincronizar_vinculos_usuario(db, u["uid"])
     notificar(db, u["uid"], "dispositivo_conectado", "Dispositivo Conectado", f"{doc['nome']} pareado com sucesso")
     return {**_publico(doc), "device_token": token}
 
@@ -67,13 +95,14 @@ def configurar(mac: str, dados: DispositivoUpdate, u=Depends(usuario_atual), db=
 @router.delete("/dispositivos/{mac}", status_code=204)
 def remover(mac: str, u=Depends(usuario_atual), db=Depends(get_db)):
     _meu(db, u["uid"], mac).delete()
+    _sincronizar_vinculos_usuario(db, u["uid"])
 
 
 # ───────────── aparelho (ESP32) — cabeçalho X-Device-Token ─────────────
 @router.get("/device/config", tags=["API do aparelho (ESP32)"], summary="Layout + ajustes (ou {alterado:false})")
 def device_config(versao_atual: int | None = None, d=Depends(dispositivo_atual), db=Depends(get_db)):
     ref, disp = d
-    ref.update({"ultima_sincronizacao": agora_iso()})
+    ref.update({"ultima_sincronizacao": agora_iso(), "statusOnline": True})
     if versao_atual == disp["config_versao"]:
         return {"alterado": False, "config_versao": disp["config_versao"]}
     cats = sorted(({"id": s.id, **s.to_dict()} for s in
@@ -101,7 +130,27 @@ def device_telemetria(dados: Telemetria, d=Depends(dispositivo_atual), db=Depend
     ref, disp = d
     estado = dados.model_dump(exclude={"acionamentos"}, exclude_none=True)
     antes, carregando = disp.get("bateria_pct"), estado.get("carregando", disp.get("carregando"))
-    ref.update({**estado, "ultima_sincronizacao": agora_iso()})
+    atualizacao = {
+        **estado,
+        "ultima_sincronizacao": agora_iso(),
+        "statusOnline": True,
+    }
+    if dados.bateria_pct is not None:
+        atualizacao["nivelBateria"] = dados.bateria_pct
+    ref.update(atualizacao)
+
+    # Atualiza status_casa/atual no Firestore para compatibilidade com DispositivoDao/DispositivoModel do FRONT-MOBILE
+    db.collection("status_casa").document("atual").set({
+        "id": disp["mac"],
+        "status": "online",
+        "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
+        "nome": disp.get("nome", "ESP32 - C.A.S.A."),
+        "macAddress": disp["mac"],
+        "idUsuarioDono": disp["owner_uid"],
+        "statusOnline": True,
+        "nivelBateria": dados.bateria_pct if dados.bateria_pct is not None else disp.get("bateria_pct", 100),
+    }, merge=True)
+
     # Notifica só ao CRUZAR o limite (evita repetir a cada sincronização)
     nova = dados.bateria_pct
     if nova is not None and nova <= settings.bateria_baixa_pct and not carregando \
@@ -139,5 +188,5 @@ def device_midia(mid: str, d=Depends(dispositivo_atual), db=Depends(get_db)):
     if not snap.exists:
         raise erro(404, "nao_encontrado", "Arquivo não encontrado.")
     m = snap.to_dict()
-    return FileResponse(storage.caminho(m["arquivo"]), media_type=m["mime"],
+    return FileResponse(storage.garantir_arquivo(m["arquivo"], db=db), media_type=m["mime"],
                         headers={"X-Content-SHA256": m["sha256"], "X-Content-Type-Options": "nosniff"})

@@ -36,7 +36,7 @@ def notificar(db, uid: str, tipo: str, titulo: str, mensagem: str) -> None:
 
 
 def liberar_midias(db, uid: str, candidatas: set[str]) -> None:
-    """Apaga (documento + arquivo em disco) as mídias candidatas que nenhum botão usa mais."""
+    """Apaga (documento + arquivo em disco e Firestore) as mídias candidatas que nenhum botão usa mais."""
     if not candidatas:
         return
     from . import storage
@@ -48,5 +48,5 @@ def liberar_midias(db, uid: str, candidatas: set[str]) -> None:
     for mid in candidatas - usadas:
         snap = col.document(mid).get()
         if snap.exists:
-            storage.remover(snap.to_dict()["arquivo"])
+            storage.remover(snap.to_dict()["arquivo"], db=db)
             col.document(mid).delete()
