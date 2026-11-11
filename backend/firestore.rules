@@ -23,6 +23,9 @@ service cloud.firestore {
       allow get: if aparelho();
       match /blocos/{b} { allow get: if aparelho(); }
     }
+    match /arquivos_esp/{doc} {
+      allow read: if true;
+    }
     match /usuarios/{uid}/categorias/{c}   { allow get, list: if aparelho(); }
     match /usuarios/{uid}/midias/{m}       { allow get: if aparelho(); }
     match /usuarios/{uid}/acionamentos/{a} { allow create, update: if aparelho(); }

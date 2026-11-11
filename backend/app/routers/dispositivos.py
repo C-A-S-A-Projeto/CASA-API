@@ -2,11 +2,18 @@
 O ESP32 v7 sincroniza diretamente com o Cloud Firestore via REST (login anônimo).
 A API gerencia vínculo (owner_uid), versionamento de prancha e credenciais Wi-Fi cifradas com AES-256-GCM.
 """
+import base64
 from datetime import datetime, timedelta, timezone
+import json
+import time
+import urllib.error
+import urllib.request
 
 from fastapi import APIRouter, Depends
 from google.cloud.firestore import Increment
+from pydantic import BaseModel, Field
 
+from .. import storage
 from ..config import settings
 from ..deps import LimitadorFalhas, erro, get_db, usuario_atual
 from ..schemas import (
@@ -20,7 +27,7 @@ from ..security import (
     cifrar_senha_wifi,
     validar_chave_wifi_b64,
 )
-from ..util import agora_iso, filtro, notificar
+from ..util import agora_iso, bump_dispositivos, filtro, notificar
 
 router = APIRouter(tags=["Dispositivos e histórico"])
 
@@ -358,7 +365,138 @@ def parear_por_mac_legado():
     raise erro(410, "rota_descontinuada", "Pareamento por MAC direto foi descontinuado. Use POST /dispositivos/parear com o código de 6 dígitos exibido no visor.")
 
 
-@router.post("/dispositivos/sincronizar-firebase", status_code=410, include_in_schema=False)
-@router.post("/dispositivo/sincronizar-firebase", status_code=410, include_in_schema=False)
-def sincronizar_legado():
-    raise erro(410, "rota_descontinuada", "O firmware v7 sincroniza diretamente com o Cloud Firestore via REST.")
+class SincronizacaoFirebaseIn(BaseModel):
+    modo_desenvolvedor: bool = False
+    arquivos: dict[str, str] = Field(default_factory=dict)
+    controle: dict = Field(default_factory=dict)
+
+
+RTDB_CONTROLE_URL = "https://projeto-casa-f4a05-default-rtdb.firebaseio.com/dispositivo/controle.json"
+
+
+def notificar_realtime_db(ts: int | None = None) -> int:
+    if ts is None:
+        ts = int(time.time())
+    payload = json.dumps({"atualizar": True, "timestamp": ts}).encode("utf-8")
+    req = urllib.request.Request(RTDB_CONTROLE_URL, data=payload, method="PUT")
+    req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status
+    except Exception as exc:
+        print(f"[RTDB] Aviso ao notificar Realtime Database: {exc}")
+        return 500
+
+
+@router.post("/dispositivos/sincronizar-firebase", summary="Sincroniza arquivos em Base64 no Firestore e aciona gatilho no Realtime Database")
+@router.post("/dispositivo/sincronizar-firebase", include_in_schema=False)
+def sincronizar_firebase(
+    dados: SincronizacaoFirebaseIn | None = None,
+    usuario: dict = Depends(usuario_atual),
+    db=Depends(get_db),
+):
+    """Grava as mídias em Base64 no Cloud Firestore (coleção 'arquivos_esp') e aciona a flag
+    'atualizar = true' no Firebase Realtime Database.
+    Suporta o modo desenvolvedor para teste físico do hardware sem necessidade de pareamento ativo.
+    """
+    if dados is None:
+        dados = SincronizacaoFirebaseIn()
+
+    uid = usuario["uid"]
+    arquivos_para_salvar: dict[str, str] = dict(dados.arquivos)
+    salvos = []
+
+    # 1. Se arquivos foram passados diretamente no payload, salvá-los no Firestore
+    for doc_id, b64_str in arquivos_para_salvar.items():
+        if not doc_id or not b64_str:
+            continue
+        try:
+            db.collection("arquivos_esp").document(doc_id).set({"b64": b64_str})
+            salvos.append(doc_id)
+        except Exception as e:
+            print(f"[Firestore] Erro ao gravar doc '{doc_id}' em arquivos_esp: {e}")
+
+    # 2. Se nenhum arquivo foi enviado pelo payload, extrair das categorias cadastradas do usuário
+    if not salvos:
+        cats = [
+            c.to_dict()
+            for c in db.collection("categorias").where("owner_uid", "==", uid).stream()
+        ]
+        cats.sort(key=lambda x: x.get("ordem", 0))
+
+        for c_idx, cat in enumerate(cats[:3]):
+            cat_id = cat.get("id") or cat.get("uid")
+            cat_num = c_idx + 1
+
+            cat_img_id = cat.get("imagem_id")
+            if cat_img_id:
+                try:
+                    caminho_img = storage.caminho_midia(cat_img_id, uid)
+                    if caminho_img.exists():
+                        b64_img = base64.b64encode(caminho_img.read_bytes()).decode("utf-8")
+                        db.collection("arquivos_esp").document(f"cat{cat_num}_foto").set({"b64": b64_img})
+                        salvos.append(f"cat{cat_num}_foto")
+                except Exception:
+                    pass
+
+            if c_idx == 0 and cat_id:
+                botoes = [
+                    b.to_dict()
+                    for b in db.collection("categorias").document(cat_id).collection("botoes").stream()
+                ]
+                botoes.sort(key=lambda x: x.get("ordem", 0))
+                for b_idx, btn in enumerate(botoes[:5]):
+                    btn_num = b_idx + 1
+                    b_img_id = btn.get("imagem_id")
+                    if b_img_id:
+                        try:
+                            caminho_img = storage.caminho_midia(b_img_id, uid)
+                            if caminho_img.exists():
+                                b64_img = base64.b64encode(caminho_img.read_bytes()).decode("utf-8")
+                                db.collection("arquivos_esp").document(f"foto{btn_num}").set({"b64": b64_img})
+                                salvos.append(f"foto{btn_num}")
+                        except Exception:
+                            pass
+
+                    b_aud_id = btn.get("audio_id")
+                    if b_aud_id:
+                        try:
+                            caminho_aud = storage.caminho_midia(b_aud_id, uid)
+                            if caminho_aud.exists():
+                                b64_aud = base64.b64encode(caminho_aud.read_bytes()).decode("utf-8")
+                                db.collection("arquivos_esp").document(f"som{btn_num}").set({"b64": b64_aud})
+                                salvos.append(f"som{btn_num}")
+                        except Exception:
+                            pass
+
+    # 3. Disparar gatilho no Realtime Database (https://.../dispositivo/controle.json)
+    ts = dados.controle.get("timestamp") if dados.controle else int(time.time())
+    rtdb_status = notificar_realtime_db(ts)
+
+    # 4. Atualizar registro de dispositivos do usuário ou dispositivo em modo desenvolvedor
+    try:
+        bump_dispositivos(uid, db)
+    except Exception:
+        pass
+
+    if dados.modo_desenvolvedor:
+        try:
+            db.collection("dispositivos").document("DEV-MODE").set({
+                "owner_uid": uid,
+                "nome": "ESP32 (Modo Desenvolvedor)",
+                "statusOnline": True,
+                "ultima_sincronizacao": agora_iso(),
+                "config_versao": Increment(1),
+            }, merge=True)
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "mensagem": "Sincronização enviada para o Firebase e Realtime Database notificado.",
+        "arquivos_sincronizados": salvos,
+        "total_arquivos": len(salvos),
+        "rtdb_status": rtdb_status,
+        "modo_desenvolvedor": dados.modo_desenvolvedor,
+        "timestamp": ts,
+    }

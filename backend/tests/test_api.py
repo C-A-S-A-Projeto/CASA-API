@@ -402,3 +402,30 @@ def test_perfil_usa_o_nome_informado_no_cadastro(ctx, monkeypatch):
     fb.usuarios["zeus@exemplo.com"] = {"uid": "u9", "nome": "Zeus Silva", "senha": "x", "email_verified": True}
     p = c.get("/me", headers={"Authorization": "Bearer tok:u9:zeus@exemplo.com:1"}).json()
     assert p["nome"] == "Zeus Silva"
+
+
+def test_sincronizar_firebase_modo_desenvolvedor(ctx, monkeypatch):
+    c, db, _ = ctx
+    from app.routers import dispositivos
+    monkeypatch.setattr(dispositivos, "notificar_realtime_db", lambda ts=None: 200)
+
+    payload = {
+        "modo_desenvolvedor": True,
+        "arquivos": {
+            "foto1": "ZXhhbXBsZQ==",
+            "som1": "c29tX2V4YW1wbGU="
+        },
+        "controle": {
+            "atualizar": True,
+            "timestamp": 1700000000
+        }
+    }
+    res = c.post("/dispositivos/sincronizar-firebase", json=payload, headers=H())
+    assert res.status_code == 200
+    data = res.json()
+    assert data["ok"] is True
+    assert "foto1" in data["arquivos_sincronizados"]
+    assert "som1" in data["arquivos_sincronizados"]
+    assert data["rtdb_status"] == 200
+    assert data["modo_desenvolvedor"] is True
+
