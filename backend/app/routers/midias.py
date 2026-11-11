@@ -1,4 +1,6 @@
-"""Imagens (pictogramas) e áudios dos botões. Metadados em usuarios/{uid}/midias e binários em arquivos_midia no Firestore (com cache em disco)."""
+"""Imagens (pictogramas) e áudios dos botões.
+Metadados em usuarios/{uid}/midias e binários em arquivos_midia no Firestore (em blocos de 192 KB).
+"""
 import uuid
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile
@@ -17,13 +19,14 @@ def _col(db, uid):
 
 
 @router.post("", status_code=201, dependencies=[Depends(Limitador(30, 60))],
-             summary="Envia imagem (PNG/JPEG/WEBP) ou áudio (MP3/WAV). O tipo é detectado pelo CONTEÚDO")
+             summary="Envia imagem (PNG/JPEG/WEBP) ou áudio (MP3/WAV <= 500 KB mono). O tipo é detectado pelo CONTEÚDO")
 def enviar(arquivo: UploadFile = File(...), tipo: str | None = Form(default=None),
            u=Depends(usuario_atual), db=Depends(get_db)):
     if tipo not in (None, "imagem", "audio"):
         raise erro(422, "validacao", "O tipo deve ser 'imagem' ou 'audio'.")
     if len(list(_col(db, u["uid"]).stream())) >= settings.max_midias_por_usuario:
         raise erro(409, "limite_midias", f"Limite de {settings.max_midias_por_usuario} arquivos atingido.")
+
     limite = max(settings.max_imagem_mb, settings.max_audio_mb) * 1024 * 1024
     dados = arquivo.file.read(limite + 1)
     if not dados:
@@ -33,9 +36,9 @@ def enviar(arquivo: UploadFile = File(...), tipo: str | None = Form(default=None
 
     audio = storage.detectar_audio(dados)
     if audio and tipo != "imagem":
-        if len(dados) > settings.max_audio_mb * 1024 * 1024:
-            raise erro(413, "arquivo_grande", f"O áudio excede {settings.max_audio_mb} MB.")
-        mime, ext, tipo_final = audio[0], audio[1], "audio"
+        # Valida e comprime se necessário (limite ESP32: 500 KB)
+        dados, mime, ext = storage.converter_audio_se_necessario(dados, audio[1])
+        tipo_final = "audio"
     else:
         if tipo == "audio":
             raise erro(415, "audio_invalido", "Envie um áudio MP3 ou WAV válido.")
@@ -46,8 +49,15 @@ def enviar(arquivo: UploadFile = File(...), tipo: str | None = Form(default=None
     nome_disco, sha = storage.salvar(dados, ext, db=db)
     nome = (arquivo.filename or f"arquivo{ext}").replace("\\", "/").split("/")[-1][:255]
     mid = uuid.uuid4().hex[:16]
-    meta = {"tipo": tipo_final, "nome_original": nome, "arquivo": nome_disco, "mime": mime,
-            "tamanho": len(dados), "sha256": sha, "criado_em": agora_iso()}
+    meta = {
+        "tipo": tipo_final,
+        "nome_original": nome,
+        "arquivo": nome_disco,
+        "mime": mime,
+        "tamanho": len(dados),
+        "sha256": sha,
+        "criado_em": agora_iso(),
+    }
     _col(db, u["uid"]).document(mid).set(meta)
     return {"id": mid, **{k: v for k, v in meta.items() if k != "arquivo"}}
 

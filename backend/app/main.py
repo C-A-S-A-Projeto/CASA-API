@@ -7,7 +7,7 @@ from fastapi.responses import JSONResponse
 
 from .config import settings
 from . import storage
-from .routers import auth, categorias, dispositivos, historico, midias, notificacoes, perfil
+from .routers import auth, categorias, dispositivos, historico, midias, notificacoes, perfil, tts
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -19,6 +19,17 @@ app = FastAPI(lifespan=lifespan, title="C.A.S.A. API", version="2.0.0",
               description="Auth: Firebase Authentication (token Bearer). Dados: Cloud Firestore.")
 app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in settings.cors_origins.split(",")],
                    allow_methods=["*"], allow_headers=["*"])
+
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    caminho = request.url.path
+    if caminho in ("/dispositivo", "/dispositivo/"):
+        print(f"[API LOG - AVISO] Requisição para '{caminho}'. Nota: rotas da API usam '/dispositivos' (plural).")
+    print(f"[API LOG] >>> {request.method} {caminho}")
+    response = await call_next(request)
+    print(f"[API LOG] <<< {request.method} {caminho} -> {response.status_code}")
+    return response
 
 
 @app.exception_handler(HTTPException)
@@ -33,7 +44,7 @@ async def _val(_: Request, e: RequestValidationError):
     return JSONResponse(status_code=422, content={"codigo": "validacao", "mensagem": msg, "detail": msg})
 
 
-for r in (auth.router, midias.router, perfil.router, categorias.router, dispositivos.router, historico.router, notificacoes.router):
+for r in (auth.router, midias.router, perfil.router, categorias.router, dispositivos.router, historico.router, notificacoes.router, tts.router):
     app.include_router(r)
 
 

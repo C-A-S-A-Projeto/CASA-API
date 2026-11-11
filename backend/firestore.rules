@@ -1,0 +1,31 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function aparelho() {
+      return request.auth != null &&
+             request.auth.token.firebase.sign_in_provider == 'anonymous';
+    }
+    match /dispositivos/{mac} {
+      allow get: if aparelho();
+      allow update: if aparelho() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'bateria_pct','nivelBateria','ip','firmware','ssid','sinal_wifi',
+          'ultima_sincronizacao','statusOnline','wifi_versao_aplicada','wifi_status']);
+    }
+    match /pareamentos/{codigo} {
+      allow create: if aparelho()
+        && codigo.matches('^[0-9]{6}$')
+        && request.resource.data.keys().hasOnly(['mac','firmware'])
+        && request.resource.data.mac is string
+        && request.resource.data.mac.size() == 17;
+    }
+    match /arquivos_midia/{f} {
+      allow get: if aparelho();
+      match /blocos/{b} { allow get: if aparelho(); }
+    }
+    match /usuarios/{uid}/categorias/{c}   { allow get, list: if aparelho(); }
+    match /usuarios/{uid}/midias/{m}       { allow get: if aparelho(); }
+    match /usuarios/{uid}/acionamentos/{a} { allow create, update: if aparelho(); }
+    match /usuarios/{uid}/notificacoes/{n} { allow create, update: if aparelho(); }
+  }
+}

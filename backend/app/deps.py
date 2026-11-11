@@ -1,13 +1,12 @@
 import time
 from collections import defaultdict, deque
 
-from fastapi import Depends, Header, HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from . import firebase
 from .config import settings
-from .security import hash_token
 
 _bearer = HTTPBearer(auto_error=False)
 _auth = firebase.FirebaseAuth()
@@ -38,29 +37,18 @@ def usuario_atual(
     except Exception:
         raise erro(401, "token_invalido", "Sessão inválida ou expirada. Faça login novamente.")
     if settings.require_email_verified and not c.get("email_verified"):
-        # Se a conta foi criada pelo app mobile (que grava direto em usuarios/{uid}), valida automaticamente
         if db.collection("usuarios").document(c["uid"]).get().exists:
             if hasattr(fb, "marcar_email_verificado"):
                 fb.marcar_email_verificado(c["uid"])
             c["email_verified"] = True
         else:
-            raise erro(403, "email_nao_verificado", "Confirme seu e-mail (link enviado pelo Firebase) para continuar.")
+            raise erro(403, "email_nao_verificado", "Confirme seu e-mail para continuar.")
     return {
         "uid": c["uid"],
         "email": c.get("email"),
         "email_verified": c.get("email_verified", False),
         "nome": c.get("name"),
     }
-
-
-def dispositivo_atual(x_device_token: str | None = Header(default=None), db=Depends(get_db)):
-    """Autentica o ESP32 pelo token guardado (hash) em dispositivos/{mac}."""
-    if not x_device_token:
-        raise erro(401, "dispositivo_nao_autenticado", "Cabeçalho X-Device-Token ausente.")
-    docs = list(db.collection("dispositivos").where(filter=FieldFilter("token_hash", "==", hash_token(x_device_token))).stream())
-    if not docs:
-        raise erro(401, "dispositivo_nao_autenticado", "Token de dispositivo inválido.")
-    return docs[0].reference, docs[0].to_dict()
 
 
 class Limitador:
@@ -78,3 +66,25 @@ class Limitador:
         if len(fila) >= self.maximo:
             raise erro(429, "muitas_requisicoes", "Muitas tentativas. Aguarde um instante e tente de novo.")
         fila.append(agora)
+
+
+class LimitadorFalhas:
+    """Contador de falhas por chave (ex: uid ou ip). Se exceder 'max_falhas' em 'janela_s', lança 429."""
+    _falhas: dict = defaultdict(deque)
+
+    @classmethod
+    def verificar(cls, chave: str, max_falhas: int = 5, janela_s: int = 600):
+        agora, fila = time.monotonic(), cls._falhas[chave]
+        while fila and agora - fila[0] > janela_s:
+            fila.popleft()
+        if len(fila) >= max_falhas:
+            raise erro(429, "muitas_tentativas", "Muitas tentativas com erro. Aguarde 10 minutos antes de tentar novamente.")
+
+    @classmethod
+    def registrar_falha(cls, chave: str):
+        cls._falhas[chave].append(time.monotonic())
+
+    @classmethod
+    def resetar(cls, chave: str):
+        if chave in cls._falhas:
+            cls._falhas[chave].clear()

@@ -30,8 +30,15 @@ def registrar_do_app(dados: AcionamentoApp, u=Depends(usuario_atual), db=Depends
         cat = s.to_dict()
         for b in cat.get("botoes", []):
             if b["id"] == dados.botao_id:
-                doc = {"botao_id": b["id"], "botao_nome": b["rotulo"], "categoria_nome": cat["nome"],
-                       "dispositivo": None, "origem": "app", "acionado_em": agora_iso()}
+                doc = {
+                    "botao_id": b["id"],
+                    "botao_nome": b["rotulo"],
+                    "categoria_nome": cat["nome"],
+                    "dispositivo": None,
+                    "origem": "app",
+                    "acionado_em": agora_iso(),
+                    "tempo_aproximado": False,
+                }
                 metricas.colecao(db, u["uid"]).document(uuid.uuid4().hex[:16]).set(doc)
                 return doc
     raise erro(404, "nao_encontrado", "Botão não encontrado.")
@@ -48,8 +55,11 @@ def limpar_tudo(u=Depends(usuario_atual), db=Depends(get_db)):
 
 @router.delete("/historico/{item_id}", summary="Remove o histórico de um botão (use o 'id' do item do ranking)")
 def remover_item(item_id: str, u=Depends(usuario_atual), db=Depends(get_db)):
-    alvo = [s for s in metricas.colecao(db, u["uid"]).stream()
-            if metricas.id_item(s.to_dict()["botao_nome"], s.to_dict()["categoria_nome"]) == item_id]
+    alvo = [
+        s for s in metricas.colecao(db, u["uid"]).stream()
+        if (s.to_dict().get("botao_id") == item_id or
+            metricas.id_item(s.to_dict().get("botao_id", ""), s.to_dict().get("botao_nome", ""), s.to_dict().get("categoria_nome", "")) == item_id)
+    ]
     if not alvo:
         raise erro(404, "nao_encontrado", "Registro não encontrado.")
     for s in alvo:

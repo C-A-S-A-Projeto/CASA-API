@@ -3,7 +3,6 @@ from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from .config import settings
 
-
 _MAC = re.compile(r"^([0-9A-Fa-f]{2}[:\-]?){5}[0-9A-Fa-f]{2}$")
 
 
@@ -18,25 +17,42 @@ class BotaoIn(BaseModel):
     rotulo: str = Field(min_length=1, max_length=60)
     significado: str | None = Field(default=None, max_length=200)
     imagem_id: str | None = None   # id retornado por POST /midias
+    imagem: str | None = None
     audio_id: str | None = None
+    audio: str | None = None
+    tipo_audio: str | None = None
 
 
 class BotaoUpdate(BaseModel):
     rotulo: str | None = Field(default=None, min_length=1, max_length=60)
     significado: str | None = None
     imagem_id: str | None = None   # envie null para remover
+    imagem: str | None = None
     audio_id: str | None = None
+    audio: str | None = None
+    tipo_audio: str | None = None
 
 
 class CategoriaIn(BaseModel):
     nome: str = Field(min_length=1, max_length=60)
     cor: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
+    imagem_id: str | None = None
+    imagem: str | None = None
+    audio_id: str | None = None
+    audio: str | None = None
+    tipo_audio: str | None = None
+    emoji: str | None = None
+
+
+class DispositivoParearIn(BaseModel):
+    codigo: str = Field(min_length=6, max_length=6, pattern=r"^[0-9]{6}$")
+    nome: str | None = Field(default=None, max_length=80)
+    chave_wifi: str | None = Field(default=None, max_length=100)
 
 
 class DispositivoIn(BaseModel):
     mac: str
     nome: str | None = Field(default=None, max_length=80)
-    nome_paciente: str | None = Field(default=None, max_length=120)
 
     @field_validator("mac")
     @classmethod
@@ -49,28 +65,55 @@ class DispositivoIn(BaseModel):
 
 class DispositivoUpdate(BaseModel):
     nome: str | None = Field(default=None, min_length=1, max_length=80)
-    nome_paciente: str | None = Field(default=None, max_length=120)
     modo: str | None = Field(default=None, max_length=20)
     volume: int | None = Field(default=None, ge=0, le=100)
-    brilho_leds: int | None = Field(default=None, ge=0, le=100)
-    brilho_telas: int | None = Field(default=None, ge=0, le=100)
-    tempo_inatividade_s: int | None = Field(default=None, ge=10, le=3600)
+
+
+class WifiRedeItemIn(BaseModel):
+    ssid: str = Field(min_length=1, max_length=32)
+    senha: str | None = Field(default=None, max_length=63)
+    aberta: bool = False
+
+
+class WifiConfigIn(BaseModel):
+    redes: list[WifiRedeItemIn] = Field(min_length=1, max_length=4)
+
+
+class WifiChaveIn(BaseModel):
+    chave_wifi: str = Field(min_length=16, max_length=100)
+
+
+class WifiRedeItemOut(BaseModel):
+    ssid: str
+    principal: bool
+
+
+class WifiStatusOut(BaseModel):
+    redes: list[WifiRedeItemOut]
+    wifi_versao: int
+    aplicada: bool
+    status: str
+    ssid_atual: str | None = None
+    remoto_disponivel: bool
 
 
 class AcionamentoDispositivo(BaseModel):
     botao_id: str
-    uid_local: str = Field(min_length=1, max_length=64)  # id gerado no ESP32 (evita duplicar no reenvio)
+    uid_local: str = Field(min_length=1, max_length=64)
     ha_segundos: int = Field(default=0, ge=0, le=60 * 60 * 24 * 30)
 
 
 class Telemetria(BaseModel):
     bateria_pct: int | None = Field(default=None, ge=0, le=100)
-    carregando: bool | None = None
+    nivelBateria: int | None = Field(default=None)
     ip: str | None = Field(default=None, max_length=45)
     firmware: str | None = Field(default=None, max_length=30)
-    ssid: str | None = Field(default=None, max_length=32)       # rede Wi-Fi atual
-    sinal_wifi: int | None = Field(default=None, ge=0, le=100)  # intensidade em %
-    acionamentos: list[AcionamentoDispositivo] = Field(default_factory=list, max_length=500)
+    ssid: str | None = Field(default=None, max_length=32)
+    wifi_versao_aplicada: int | None = None
+    wifi_status: str | None = None
+    sinal_wifi: int | None = Field(default=None, ge=0, le=100)
+    statusOnline: bool | None = None
+    ultima_sincronizacao: str | None = None
 
 
 class OrdemIn(BaseModel):
@@ -112,7 +155,7 @@ class CadastroIn(BaseModel):
 class ConfirmarIn(BaseModel):
     email: EmailStr
     codigo: str = Field(pattern=r"^\d{6}$")
-    senha: str   # reenviada aqui: o servidor NÃO guarda a senha entre as duas etapas
+    senha: str
 
     _senha = field_validator("senha")(validar_senha)
 

@@ -1,7 +1,10 @@
 """Sino de notificações (pareamento, bateria baixa)."""
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends, Query
 
 from ..deps import erro, get_db, usuario_atual
+from ..util import agora_iso
 
 router = APIRouter(prefix="/notificacoes", tags=["Notificações"])
 
@@ -12,10 +15,18 @@ def _col(db, uid):
 
 @router.get("")
 def listar(apenas_nao_lidas: bool = False, limite: int = Query(30, ge=1, le=100), u=Depends(usuario_atual), db=Depends(get_db)):
-    todas = sorted(({"id": s.id, **s.to_dict()} for s in _col(db, u["uid"]).stream()),
-                   key=lambda n: n["criada_em"], reverse=True)
-    itens = [n for n in todas if not (apenas_nao_lidas and n["lida"])][:limite]
-    return {"nao_lidas": sum(1 for n in todas if not n["lida"]), "itens": itens}
+    def _obter_doc(s):
+        d = s.to_dict() or {}
+        criada = d.get("criada_em")
+        if not criada:
+            criada = s.create_time.isoformat() if s.create_time else agora_iso()
+            d["criada_em"] = criada
+        return {"id": s.id, **d}
+
+    todas = sorted((_obter_doc(s) for s in _col(db, u["uid"]).stream()),
+                   key=lambda n: n.get("criada_em") or "", reverse=True)
+    itens = [n for n in todas if not (apenas_nao_lidas and n.get("lida"))][:limite]
+    return {"nao_lidas": sum(1 for n in todas if not n.get("lida")), "itens": itens}
 
 
 @router.post("/lidas", summary="Marca todas como lidas")

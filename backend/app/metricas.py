@@ -30,20 +30,29 @@ def colecao(db, uid):
 
 def carregar(db, uid: str, periodo: str, dispositivo: str | None = None, busca: str | None = None) -> list[dict]:
     ini, out = inicio_janela(periodo), []
+    disp_norm = dispositivo.strip().upper() if dispositivo else None
     for s in colecao(db, uid).stream():
         a = s.to_dict()
-        dt = _dt(a["acionado_em"])
+        dt = _dt(a.get("acionado_em") or agora_iso())
         if ini and dt < ini:
             continue
-        if dispositivo and a.get("dispositivo") != dispositivo:
-            continue
-        if busca and busca.strip().lower() not in a["botao_nome"].lower():
+        if disp_norm:
+            d_mac = (a.get("dispositivo") or "").strip().upper()
+            if d_mac != disp_norm:
+                continue
+        if busca and busca.strip().lower() not in (a.get("botao_nome") or "").lower():
             continue
         out.append({**a, "_id": s.id, "_dt": dt})
     return out
 
 
-def id_item(nome: str, categoria: str) -> str:
+def agora_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def id_item(chave: str, nome: str, categoria: str) -> str:
+    if chave:
+        return chave
     return hashlib.sha1(f"{nome}|{categoria}".encode()).hexdigest()[:12]
 
 
@@ -68,30 +77,62 @@ def _fmt_relativo(dt: datetime) -> str:
 
 
 def ranking(registros: list[dict], limite: int) -> dict:
-    grupos: dict[tuple, dict] = {}
+    grupos: dict[str, dict] = {}
     for a in registros:
-        g = grupos.setdefault((a["botao_nome"], a["categoria_nome"]), {"total": 0, "ultimo": a["_dt"]})
+        b_id = a.get("botao_id") or f"{a.get('botao_nome', '')}|{a.get('categoria_nome', '')}"
+        g = grupos.setdefault(b_id, {
+            "total": 0,
+            "ultimo": a["_dt"],
+            "botao_id": a.get("botao_id") or b_id,
+            "nome": a.get("botao_nome") or "Ação",
+            "categoria": a.get("categoria_nome") or "Geral",
+            "tempo_aproximado": False,
+        })
         g["total"] += 1
-        g["ultimo"] = max(g["ultimo"], a["_dt"])
+        if a["_dt"] >= g["ultimo"]:
+            g["ultimo"] = a["_dt"]
+            g["nome"] = a.get("botao_nome") or g["nome"]
+            g["categoria"] = a.get("categoria_nome") or g["categoria"]
+        if a.get("tempo_aproximado"):
+            g["tempo_aproximado"] = True
+
     itens = []
-    for (nome, cat), g in grupos.items():
+    for chave, g in grupos.items():
         t, ult = g["total"], g["ultimo"]
-        itens.append({"id": id_item(nome, cat), "nome": nome, "categoria": cat, "total": t,
-                      "ultimo_acionamento": ult.isoformat(),
-                      "detalhe": f"{t} {'VEZ' if t == 1 else 'VEZES'} - {_fmt_relativo(ult)}",
-                      "hora": ult.astimezone(TZ).strftime("%H:%M"), "data": _fmt_data(ult), "_u": ult})
+        itens.append({
+            "id": g["botao_id"],
+            "botao_id": g["botao_id"],
+            "nome": g["nome"],
+            "categoria": g["categoria"],
+            "total": t,
+            "ultimo_acionamento": ult.isoformat(),
+            "detalhe": f"{t} {'VEZ' if t == 1 else 'VEZES'} - {_fmt_relativo(ult)}",
+            "hora": ult.astimezone(TZ).strftime("%H:%M"),
+            "data": _fmt_data(ult),
+            "tempo_aproximado": g["tempo_aproximado"],
+            "_u": ult,
+        })
     itens.sort(key=lambda i: (-i["total"], -i["_u"].timestamp()))
     for i in itens:
         del i["_u"]
-    metade = (len(itens) + 1) // 2  # topo = mais acionados; resto (invertido) = menos acionados
-    return {"total": len(registros), "mais": itens[:metade][:limite], "menos": list(reversed(itens[metade:]))[:limite]}
+    metade = (len(itens) + 1) // 2
+    return {
+        "total": len(registros),
+        "mais": itens[:metade][:limite],
+        "menos": list(reversed(itens[metade:]))[:limite],
+    }
 
 
 def desempenho(registros: list[dict], periodo: str) -> dict:
-    locais = [(a["_dt"].astimezone(TZ), a["botao_nome"], a["categoria_nome"]) for a in registros]
+    locais = [
+        (a["_dt"].astimezone(TZ), a.get("botao_nome") or "Ação", a.get("categoria_nome") or "Geral", a.get("tempo_aproximado", False))
+        for a in registros
+    ]
     agora = datetime.now(TZ)
     if periodo == "dia":
-        c = Counter(l[0].hour for l in locais)
+        # Ignora registros com tempo_aproximado nos gráficos por hora
+        locais_validos = [l for l in locais if not l[3]]
+        c = Counter(l[0].hour for l in locais_validos)
         serie, dias = [{"name": f"{h:02d}h", "valor": c.get(h, 0)} for h in range(24)], 1
     elif periodo in ("semana", "mes"):
         n = 7 if periodo == "semana" else 30
@@ -104,7 +145,12 @@ def desempenho(registros: list[dict], periodo: str) -> dict:
         serie = [{"name": f"{k[5:]}/{k[:4]}", "valor": v} for k, v in sorted(c.items())]
         dias = max(1, (agora.date() - min(l[0] for l in locais).date()).days + 1) if locais else 1
     total = len(locais)
-    return {"periodo": periodo, "total": total, "tem_dados": total > 0, "media_por_dia": round(total / dias, 2),
-            "serie": serie,
-            "por_categoria": [{"name": n, "valor": v} for n, v in Counter(l[2] for l in locais).most_common()],
-            "top_botoes": [{"name": n, "valor": v} for n, v in Counter(l[1] for l in locais).most_common(5)]}
+    return {
+        "periodo": periodo,
+        "total": total,
+        "tem_dados": total > 0,
+        "media_por_dia": round(total / dias, 2),
+        "serie": serie,
+        "por_categoria": [{"name": n, "valor": v} for n, v in Counter(l[2] for l in locais).most_common()],
+        "top_botoes": [{"name": n, "valor": v} for n, v in Counter(l[1] for l in locais).most_common(5)],
+    }

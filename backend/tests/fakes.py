@@ -1,14 +1,28 @@
 """Firestore e Firebase Auth falsos (em memória) para testar sem credenciais."""
 import copy
+from datetime import datetime, timezone
+
+from google.cloud.firestore import Increment
 
 
 class Snap:
     def __init__(self, ref, data):
         self.reference, self.id, self._d = ref, ref.id, data
         self.exists = data is not None
+        if self.exists:
+            if isinstance(data, dict) and "_create_time" in data:
+                self.create_time = data["_create_time"]
+            else:
+                self.create_time = datetime.now(timezone.utc)
+        else:
+            self.create_time = None
 
     def to_dict(self):
-        return copy.deepcopy(self._d)
+        if self._d is None:
+            return None
+        d = copy.deepcopy(self._d)
+        d.pop("_create_time", None)
+        return d
 
 
 class DocRef:
@@ -19,12 +33,32 @@ class DocRef:
         return Snap(self, self.db.data.get(self.path))
 
     def set(self, data, merge=False):
-        self.db.data[self.path] = {**self.db.data.get(self.path, {}), **copy.deepcopy(data)} if merge else copy.deepcopy(data)
+        dados_processados = {}
+        for k, v in data.items():
+            if isinstance(v, Increment):
+                atual = self.db.data.get(self.path, {}).get(k, 0) or 0
+                dados_processados[k] = atual + v.value
+            else:
+                dados_processados[k] = copy.deepcopy(v)
+
+        if merge:
+            atual_dict = self.db.data.get(self.path, {})
+            self.db.data[self.path] = {**atual_dict, **dados_processados}
+        else:
+            self.db.data[self.path] = dados_processados
+
+        if "_create_time" not in self.db.data[self.path]:
+            self.db.data[self.path]["_create_time"] = datetime.now(timezone.utc)
 
     def update(self, campos):
         if self.path not in self.db.data:
             raise KeyError("documento inexistente")
-        self.db.data[self.path].update(copy.deepcopy(campos))
+        for k, v in campos.items():
+            if isinstance(v, Increment):
+                atual = self.db.data[self.path].get(k, 0) or 0
+                self.db.data[self.path][k] = atual + v.value
+            else:
+                self.db.data[self.path][k] = copy.deepcopy(v)
 
     def delete(self):
         self.db.data.pop(self.path, None)
@@ -66,14 +100,14 @@ class FakeFirestore:
 class FakeAuth:
     """Tokens de teste: 'tok:<uid>:<email>:<verificado 1/0>'."""
     def __init__(self):
-        self.apagados, self.usuarios = [], {}   # usuarios: email -> dict(uid, nome, email_verified)
+        self.apagados, self.usuarios = [], {}
 
     def verify(self, token):
         partes = token.split(":")
         if len(partes) != 4 or partes[0] != "tok":
             raise ValueError("token inválido")
         claims = {"uid": partes[1], "email": partes[2], "email_verified": partes[3] == "1"}
-        if partes[2] in self.usuarios:  # o Firebase real inclui o displayName no token ("name")
+        if partes[2] in self.usuarios:
             claims["name"] = self.usuarios[partes[2]]["nome"]
         return claims
 
