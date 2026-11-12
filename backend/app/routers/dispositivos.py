@@ -439,7 +439,7 @@ def sincronizar_firebase(
                 except Exception:
                     pass
 
-            if c_idx == 0 and cat_id:
+            if cat_id:
                 botoes = [
                     b.to_dict()
                     for b in db.collection("categorias").document(cat_id).collection("botoes").stream()
@@ -453,8 +453,11 @@ def sincronizar_firebase(
                             caminho_img = storage.caminho_midia(b_img_id, uid)
                             if caminho_img.exists():
                                 b64_img = base64.b64encode(caminho_img.read_bytes()).decode("utf-8")
-                                db.collection("arquivos_esp").document(f"foto{btn_num}").set({"b64": b64_img})
-                                salvos.append(f"foto{btn_num}")
+                                db.collection("arquivos_esp").document(f"cat{cat_num}_foto{btn_num}").set({"b64": b64_img})
+                                salvos.append(f"cat{cat_num}_foto{btn_num}")
+                                if cat_num == 1:
+                                    db.collection("arquivos_esp").document(f"foto{btn_num}").set({"b64": b64_img})
+                                    salvos.append(f"foto{btn_num}")
                         except Exception:
                             pass
 
@@ -464,8 +467,11 @@ def sincronizar_firebase(
                             caminho_aud = storage.caminho_midia(b_aud_id, uid)
                             if caminho_aud.exists():
                                 b64_aud = base64.b64encode(caminho_aud.read_bytes()).decode("utf-8")
-                                db.collection("arquivos_esp").document(f"som{btn_num}").set({"b64": b64_aud})
-                                salvos.append(f"som{btn_num}")
+                                db.collection("arquivos_esp").document(f"cat{cat_num}_som{btn_num}").set({"b64": b64_aud})
+                                salvos.append(f"cat{cat_num}_som{btn_num}")
+                                if cat_num == 1:
+                                    db.collection("arquivos_esp").document(f"som{btn_num}").set({"b64": b64_aud})
+                                    salvos.append(f"som{btn_num}")
                         except Exception:
                             pass
 
