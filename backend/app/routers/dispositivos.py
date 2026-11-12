@@ -439,6 +439,17 @@ def sincronizar_firebase(
                 except Exception:
                     pass
 
+            cat_aud_id = cat.get("audio_id")
+            if cat_aud_id:
+                try:
+                    caminho_aud = storage.caminho_midia(cat_aud_id, uid)
+                    if caminho_aud.exists():
+                        b64_aud = base64.b64encode(caminho_aud.read_bytes()).decode("utf-8")
+                        db.collection("arquivos_esp").document(f"cat{cat_num}_som").set({"b64": b64_aud})
+                        salvos.append(f"cat{cat_num}_som")
+                except Exception:
+                    pass
+
             if cat_id:
                 botoes = [
                     b.to_dict()
