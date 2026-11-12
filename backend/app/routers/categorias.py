@@ -173,7 +173,7 @@ def criar_botao(cid: str, dados: BotaoIn, u=Depends(usuario_atual), db=Depends(g
         "audio_id": dados.audio_id,
         "audio": dados.audio or (aud["nome_original"] if aud else None),
         "tipo_audio": dados.tipo_audio,
-        "ordem": len(botoes),
+        "ordem": dados.ordem if dados.ordem is not None else len(botoes),
     }
     ref.update({"botoes": botoes + [botao]})
     bump_dispositivos(db, u["uid"])
@@ -197,6 +197,8 @@ def editar_botao(cid: str, bid: str, dados: BotaoUpdate, u=Depends(usuario_atual
         b["rotulo"] = novo_rotulo
     if "significado" in campos:
         b["significado"] = campos["significado"]
+    if "ordem" in campos:
+        b["ordem"] = campos["ordem"]
 
     if "imagem_id" in campos:
         if campos["imagem_id"]:

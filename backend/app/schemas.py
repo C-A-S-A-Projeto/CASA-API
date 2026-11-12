@@ -16,6 +16,7 @@ class PerfilIn(BaseModel):
 class BotaoIn(BaseModel):
     rotulo: str = Field(min_length=1, max_length=60)
     significado: str | None = Field(default=None, max_length=200)
+    ordem: int | None = Field(default=None, ge=0, le=4)
     imagem_id: str | None = None   # id retornado por POST /midias
     imagem: str | None = None
     audio_id: str | None = None
@@ -26,6 +27,7 @@ class BotaoIn(BaseModel):
 class BotaoUpdate(BaseModel):
     rotulo: str | None = Field(default=None, min_length=1, max_length=60)
     significado: str | None = None
+    ordem: int | None = Field(default=None, ge=0, le=4)
     imagem_id: str | None = None   # envie null para remover
     imagem: str | None = None
     audio_id: str | None = None
