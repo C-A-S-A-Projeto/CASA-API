@@ -259,3 +259,62 @@ def test_delete_dispositivo_preserva_segredo(ctx):
     # Dispositivo foi apagado, mas chave_wifi foi mantida
     assert ("dispositivos", mac) not in db.data
     assert ("dispositivos_segredos", mac) in db.data
+
+
+# ───────────── Teste 7: Status Online com TTL de 12 Minutos ─────────────
+def test_online_ttl_12_minutos(ctx):
+    c, db, _ = ctx
+    mac = "AA:BB:CC:DD:EE:06"
+    agora = datetime.now(timezone.utc)
+
+    # 1. Sincronizado há 11 minutos -> ONLINE
+    sync_11m = (agora - timedelta(minutes=11)).isoformat().replace("+00:00", "Z")
+    db.data[("dispositivos", mac)] = {
+        "mac": mac,
+        "owner_uid": "u1",
+        "nome": "ESP32",
+        "ultima_sincronizacao": sync_11m,
+    }
+    r = c.get("/dispositivos", headers=H("u1"))
+    assert r.status_code == 200
+    assert r.json()[0]["online"] is True
+
+    # 2. Sincronizado há 13 minutos -> OFFLINE
+    sync_13m = (agora - timedelta(minutes=13)).isoformat().replace("+00:00", "Z")
+    db.data[("dispositivos", mac)]["ultima_sincronizacao"] = sync_13m
+    r2 = c.get("/dispositivos", headers=H("u1"))
+    assert r2.status_code == 200
+    assert r2.json()[0]["online"] is False
+
+    # 3. Epoch numérico recente -> ONLINE
+    db.data[("dispositivos", mac)]["ultima_sincronizacao"] = int(agora.timestamp() * 1000)
+    r3 = c.get("/dispositivos", headers=H("u1"))
+    assert r3.status_code == 200
+    assert r3.json()[0]["online"] is True
+
+
+# ───────────── Teste 8: Pareamento com Redes Reservas Iniciais ─────────────
+def test_pareamento_com_redes_reservas(ctx):
+    c, db, _ = ctx
+    chave = base64.b64encode(os.urandom(32)).decode("ascii")
+    mac = "AA:BB:CC:DD:EE:07"
+    db.data[("pareamentos", "777888")] = {"mac": mac, "firmware": "v2.11.0"}
+
+    payload = {
+        "codigo": "777888",
+        "chave_wifi": chave,
+        "redes_reservas": [
+            {"ssid": "Reserva1", "senha": "SenhaReserva123"},
+            {"ssid": "ReservaAberta", "aberta": True},
+        ]
+    }
+    r = c.post("/dispositivos/parear", json=payload, headers=H("u1"))
+    assert r.status_code == 201
+    disp_doc = db.data[("dispositivos", mac)]
+    assert disp_doc["wifi_versao"] == 1
+    assert len(disp_doc["wifi_redes"]) == 2
+    assert disp_doc["wifi_redes"][0]["ssid"] == "Reserva1"
+    assert disp_doc["wifi_redes"][0]["senha_cifrada"] != ""
+    assert disp_doc["wifi_redes"][1]["ssid"] == "ReservaAberta"
+    assert disp_doc["wifi_redes"][1]["senha_cifrada"] == ""
+

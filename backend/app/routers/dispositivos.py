@@ -40,15 +40,22 @@ PUBLICO = (
 
 
 def _online(d: dict) -> bool:
-    """Status online calculado: última sincronização dentro dos últimos 10 minutos."""
+    """Status online calculado: última sincronização dentro dos últimos 12 minutos (TTL com tolerância)."""
     ult = d.get("ultima_sincronizacao")
     if not ult:
         return False
     try:
-        dt = datetime.fromisoformat(ult)
+        if isinstance(ult, (int, float)) or (isinstance(ult, str) and ult.strip().isdigit()):
+            val = float(ult)
+            ts = val if val > 10_000_000_000 else val * 1000.0
+            dt = datetime.fromtimestamp(ts / 1000.0, tz=timezone.utc)
+        else:
+            iso_str = str(ult).strip().replace("Z", "+00:00")
+            dt = datetime.fromisoformat(iso_str)
         if not dt.tzinfo:
             dt = dt.replace(tzinfo=timezone.utc)
-        return (datetime.now(timezone.utc) - dt) <= timedelta(minutes=settings.device_offline_minutos)
+        diff_segundos = (datetime.now(timezone.utc) - dt).total_seconds()
+        return -120 <= diff_segundos <= (settings.device_offline_minutos * 60)
     except Exception:
         return False
 
@@ -76,13 +83,11 @@ def _meu(db, uid: str, mac: str):
 
 def _sincronizar_vinculos_usuario(db, uid: str):
     ref_u = db.collection("usuarios").document(uid)
-    snap_u = ref_u.get()
-    if snap_u.exists:
-        macs = [
-            d.to_dict().get("mac")
-            for d in db.collection("dispositivos").where(filter=filtro("owner_uid", uid)).stream()
-        ]
-        ref_u.set({"dispositivosVinculados": [m for m in macs if m]}, merge=True)
+    macs = [
+        d.to_dict().get("mac")
+        for d in db.collection("dispositivos").where(filter=filtro("owner_uid", uid)).stream()
+    ]
+    ref_u.set({"dispositivosVinculados": [m for m in macs if m]}, merge=True)
 
 
 def _limpar_pareamentos_antigos(db):
@@ -141,9 +146,10 @@ def parear_por_codigo(dados: DispositivoParearIn, u=Depends(usuario_atual), db=D
         raise erro(409, "dispositivo_ja_vinculado", "Este dispositivo já está vinculado a uma conta.")
 
     # 3b. Se recebida chave_wifi (Base64 de 32 bytes), valida e armazena em dispositivos_segredos
+    chave_bytes = None
     if dados.chave_wifi:
         try:
-            validar_chave_wifi_b64(dados.chave_wifi)
+            chave_bytes = validar_chave_wifi_b64(dados.chave_wifi)
         except ValueError as ve:
             LimitadorFalhas.registrar_falha(u["uid"])
             raise erro(422, "chave_wifi_invalida", str(ve))
@@ -157,6 +163,25 @@ def parear_por_codigo(dados: DispositivoParearIn, u=Depends(usuario_atual), db=D
 
     # 4. Criação do documento do dispositivo vinculado à conta
     nome_disp = dados.nome or "ESP32 - C.A.S.A."
+
+    redes_salvas = []
+    wifi_versao = 0
+    if dados.redes_reservas and chave_bytes:
+        for item in dados.redes_reservas:
+            ssid_limpo = item.ssid.strip()
+            if not ssid_limpo:
+                continue
+            if item.aberta or not item.senha:
+                cifrada = ""
+            else:
+                cifrada = cifrar_senha_wifi(item.senha, chave_bytes)
+            redes_salvas.append({
+                "ssid": ssid_limpo,
+                "senha_cifrada": cifrada,
+            })
+        if redes_salvas:
+            wifi_versao = 1
+
     doc_disp = {
         "mac": mac,
         "owner_uid": u["uid"],
@@ -165,8 +190,8 @@ def parear_por_codigo(dados: DispositivoParearIn, u=Depends(usuario_atual), db=D
         "volume": 70,
         "nome": nome_disp,
         "criado_em": agora_iso(),
-        "wifi_versao": 0,
-        "wifi_redes": [],
+        "wifi_versao": wifi_versao,
+        "wifi_redes": redes_salvas,
     }
     ref_disp.set(doc_disp)
 

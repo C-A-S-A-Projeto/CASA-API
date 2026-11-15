@@ -9,7 +9,7 @@ class Settings(BaseSettings):
     max_categorias: int = 3
     max_botoes_por_categoria: int = 5
     bateria_baixa_pct: int = 20
-    device_offline_minutos: int = 10
+    device_offline_minutos: int = 12
     timezone: str = "America/Sao_Paulo"
 
     # Segredo usado no hash dos códigos de e-mail. TROQUE em produção (openssl rand -hex 32)

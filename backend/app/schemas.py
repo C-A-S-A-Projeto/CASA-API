@@ -46,10 +46,17 @@ class CategoriaIn(BaseModel):
     emoji: str | None = None
 
 
+class WifiRedeItemIn(BaseModel):
+    ssid: str = Field(min_length=1, max_length=32)
+    senha: str | None = Field(default=None, max_length=63)
+    aberta: bool = False
+
+
 class DispositivoParearIn(BaseModel):
     codigo: str = Field(min_length=6, max_length=6, pattern=r"^[0-9]{6}$")
     nome: str | None = Field(default=None, max_length=80)
     chave_wifi: str | None = Field(default=None, max_length=100)
+    redes_reservas: list[WifiRedeItemIn] | None = None
 
 
 class DispositivoIn(BaseModel):
@@ -69,12 +76,6 @@ class DispositivoUpdate(BaseModel):
     nome: str | None = Field(default=None, min_length=1, max_length=80)
     modo: str | None = Field(default=None, max_length=20)
     volume: int | None = Field(default=None, ge=0, le=100)
-
-
-class WifiRedeItemIn(BaseModel):
-    ssid: str = Field(min_length=1, max_length=32)
-    senha: str | None = Field(default=None, max_length=63)
-    aberta: bool = False
 
 
 class WifiConfigIn(BaseModel):
