@@ -1,34 +1,78 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{db}/documents {
+
+    // 1. Aparelho Físico ESP32 (Login Anônimo no Firebase)
     function aparelho() {
       return request.auth != null &&
              request.auth.token.firebase.sign_in_provider == 'anonymous';
     }
+
+    // 2. Usuário Autenticado (App Mobile Android e Web)
+    function usuarioLogado() {
+      return request.auth != null &&
+             request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function dono(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+
+    // Coleção do Usuário e todas as suas subcoleções (categorias, mídias, acionamentos, notificações)
+    match /usuarios/{uid} {
+      allow read, write: if dono(uid);
+
+      match /{document=**} {
+        allow read, write: if dono(uid);
+      }
+
+      // Permissões específicas necessárias para o ESP32 (aparelho físico)
+      match /categorias/{c}   { allow get, list: if aparelho(); }
+      match /midias/{m}       { allow get: if aparelho(); }
+      match /acionamentos/{a} { allow create, update: if aparelho(); }
+      match /notificacoes/{n} { allow create, update: if aparelho(); }
+    }
+
+    // Coleção de Dispositivos (ESP32)
     match /dispositivos/{mac} {
+      // Telemetria do hardware ESP32
       allow get: if aparelho();
       allow update: if aparelho() &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'bateria_pct','nivelBateria','ip','firmware','ssid','sinal_wifi',
-          'ultima_sincronizacao','statusOnline','wifi_versao_aplicada','wifi_status']);
+          'ultima_sincronizacao','statusOnline','wifi_versao_aplicada','wifi_status','log_url']);
+
+      // App Mobile / Usuário autenticado pode ler e registrar seu dispositivo
+      allow read, write: if usuarioLogado();
     }
+
+    // Coleção temporária de Pareamentos gerada pelo ESP32
     match /pareamentos/{codigo} {
+      // Hardware ESP32 publica seu código de 6 dígitos ao inicializar
       allow create: if aparelho()
         && codigo.matches('^[0-9]{6}$')
         && request.resource.data.keys().hasOnly(['mac','firmware'])
         && request.resource.data.mac is string
         && request.resource.data.mac.size() == 17;
+
+      // App Mobile / Usuário autenticado pode ler para vincular e remover após sucesso
+      allow read, delete: if usuarioLogado();
     }
+
+    // Mídias particionadas para o ESP32
     match /arquivos_midia/{f} {
       allow get: if aparelho();
-      match /blocos/{b} { allow get: if aparelho(); }
+      allow read, write: if usuarioLogado();
+      match /blocos/{b} {
+        allow get: if aparelho();
+        allow read, write: if usuarioLogado();
+      }
     }
+
+    // Sincronização direta em modo desenvolvedor (Base64)
     match /arquivos_esp/{doc} {
       allow read: if true;
+      allow write: if usuarioLogado();
     }
-    match /usuarios/{uid}/categorias/{c}   { allow get, list: if aparelho(); }
-    match /usuarios/{uid}/midias/{m}       { allow get: if aparelho(); }
-    match /usuarios/{uid}/acionamentos/{a} { allow create, update: if aparelho(); }
-    match /usuarios/{uid}/notificacoes/{n} { allow create, update: if aparelho(); }
   }
 }
