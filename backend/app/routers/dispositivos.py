@@ -62,8 +62,9 @@ def _online(d: dict) -> bool:
 
 def _publico(d: dict) -> dict:
     base = {k: d.get(k) for k in PUBLICO}
-    mac = d.get("mac", "")
-    sufixo = mac.replace(":", "")[-4:] if len(mac) >= 4 else "0000"
+    mac = d.get("mac") or d.get("id") or ""
+    sufixo = mac.replace(":", "").replace("-", "")[-4:] if len(mac) >= 4 else "0000"
+    base["mac"] = mac
     base["online"] = _online(d)
     base["codigo"] = f"ESP32-{sufixo}"
     return base
@@ -74,7 +75,13 @@ def _meu(db, uid: str, mac: str):
     ref = db.collection("dispositivos").document(mac_formatado)
     snap = ref.get()
     if not snap.exists:
-        raise erro(404, "nao_encontrado", "Dispositivo não encontrado.")
+        ref_alt = db.collection("dispositivos").document(mac)
+        snap_alt = ref_alt.get()
+        if snap_alt.exists:
+            ref = ref_alt
+            snap = snap_alt
+        else:
+            raise erro(404, "nao_encontrado", "Dispositivo não encontrado.")
     dados = snap.to_dict() or {}
     if dados.get("owner_uid") != uid:
         raise erro(404, "nao_encontrado", "Dispositivo não encontrado.")
@@ -213,10 +220,15 @@ def parear_por_codigo(dados: DispositivoParearIn, u=Depends(usuario_atual), db=D
 # ───────────── Gerenciamento de dispositivos ─────────────
 @router.get("/dispositivos", summary="Lista os dispositivos do responsável autenticado")
 def listar(u=Depends(usuario_atual), db=Depends(get_db)):
-    return [
-        _publico(d.to_dict())
-        for d in db.collection("dispositivos").where(filter=filtro("owner_uid", u["uid"])).stream()
-    ]
+    itens = []
+    for d in db.collection("dispositivos").where(filter=filtro("owner_uid", u["uid"])).stream():
+        if d.id == "DEV-MODE":
+            continue
+        dados = d.to_dict() or {}
+        if dados.get("modo_desenvolvedor") or dados.get("mac") == "DEV-MODE":
+            continue
+        itens.append(_publico({**dados, "id": d.id}))
+    return itens
 
 
 @router.patch("/dispositivos/{mac}", summary="Ajustes de nome e volume (0-100)")
@@ -515,23 +527,11 @@ def sincronizar_firebase(
     ts = dados.controle.get("timestamp") if dados.controle else int(time.time())
     rtdb_status = notificar_realtime_db(ts)
 
-    # 4. Atualizar registro de dispositivos do usuário ou dispositivo em modo desenvolvedor
+    # 4. Atualizar registro de dispositivos do usuário
     try:
         bump_dispositivos(uid, db)
     except Exception:
         pass
-
-    if dados.modo_desenvolvedor:
-        try:
-            db.collection("dispositivos").document("DEV-MODE").set({
-                "owner_uid": uid,
-                "nome": "ESP32 (Modo Desenvolvedor)",
-                "statusOnline": True,
-                "ultima_sincronizacao": agora_iso(),
-                "config_versao": Increment(1),
-            }, merge=True)
-        except Exception:
-            pass
 
     return {
         "ok": True,
