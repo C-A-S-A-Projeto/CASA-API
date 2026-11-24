@@ -99,7 +99,7 @@ def processar_imagem(dados: bytes) -> bytes:
             im.save(
                 saida,
                 format="JPEG",
-                quality=85,
+                quality=78,
                 optimize=False,
                 progressive=False,
                 subsampling="4:2:0",
@@ -149,7 +149,7 @@ def gerar_imagem_padrao(texto: str, cor_hex: str | None = None) -> bytes:
     img.save(
         saida,
         format="JPEG",
-        quality=85,
+        quality=78,
         optimize=False,
         progressive=False,
         subsampling="4:2:0",
@@ -157,8 +157,12 @@ def gerar_imagem_padrao(texto: str, cor_hex: str | None = None) -> bytes:
     return saida.getvalue()
 
 
+def calcular_total_blocos(tamanho: int) -> int:
+    return max(1, (tamanho + TAMANHO_BLOCO - 1) // TAMANHO_BLOCO)
+
+
 def salvar(dados: bytes, extensao: str, db=None) -> tuple[str, str]:
-    """Salva os bytes em disco e no Firestore em blocos de 196608 bytes em arquivos_midia/{nome}/blocos/{idx:04d}."""
+    """Salva os bytes em disco e no Firestore em blocos de 196608 bytes (blocos ANTES dos metadados)."""
     garantir_pasta()
     if not extensao.startswith("."):
         extensao = f".{extensao}"
@@ -168,13 +172,7 @@ def salvar(dados: bytes, extensao: str, db=None) -> tuple[str, str]:
 
     if db is not None:
         doc_ref = db.collection("arquivos_midia").document(nome)
-        total_blocos = (len(dados) + TAMANHO_BLOCO - 1) // TAMANHO_BLOCO
-        doc_ref.set({
-            "arquivo": nome,
-            "tamanho": len(dados),
-            "sha256": sha,
-            "total_blocos": total_blocos,
-        })
+        total_blocos = calcular_total_blocos(len(dados))
         col_blocos = doc_ref.collection("blocos")
         for idx in range(total_blocos):
             fatia = dados[idx * TAMANHO_BLOCO : (idx + 1) * TAMANHO_BLOCO]
@@ -182,6 +180,12 @@ def salvar(dados: bytes, extensao: str, db=None) -> tuple[str, str]:
                 "ordem": idx,
                 "dados_b64": base64.b64encode(fatia).decode("ascii"),
             })
+        doc_ref.set({
+            "arquivo": nome,
+            "tamanho": len(dados),
+            "sha256": sha,
+            "total_blocos": total_blocos,
+        })
 
     return nome, sha
 

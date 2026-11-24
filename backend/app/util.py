@@ -8,7 +8,7 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 
 
 def agora_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def slugify(t: str) -> str:
@@ -21,9 +21,14 @@ def filtro(campo: str, valor):
 
 
 def bump_dispositivos(db, uid: str) -> None:
-    """Avisa os aparelhos do usuário que há conteúdo novo (o ESP32 compara config_versao)."""
+    """Avisa os aparelhos do usuário que há conteúdo novo (config_versao + gatilho RTDB por MAC)."""
+    from .firebase import rtdb_disparar_flag
     for d in db.collection("dispositivos").where(filter=filtro("owner_uid", uid)).stream():
         d.reference.update({"config_versao": Increment(1)})
+        dados = d.to_dict() or {}
+        mac = (dados.get("mac") or d.id or "").strip().upper()
+        if mac and mac != "DEV-MODE":
+            rtdb_disparar_flag(mac)
 
 
 def notificar(db, uid: str, tipo: str, titulo: str, mensagem: str) -> None:

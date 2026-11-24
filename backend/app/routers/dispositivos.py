@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from .. import storage
 from ..config import settings
 from ..deps import LimitadorFalhas, erro, get_db, usuario_atual
+from ..firebase import rtdb_disparar_flag, rtdb_remover_controle
 from ..schemas import (
     DispositivoParearIn,
     DispositivoUpdate,
@@ -35,7 +36,7 @@ PUBLICO = (
     "mac", "nome", "ssid", "sinal_wifi", "modo", "ip", "firmware",
     "bateria_pct", "nivelBateria", "statusOnline", "ultima_sincronizacao",
     "volume", "config_versao", "wifi_versao", "wifi_versao_aplicada",
-    "wifi_status", "criado_em"
+    "wifi_status", "pareado_em", "criado_em"
 )
 
 
@@ -88,13 +89,45 @@ def _meu(db, uid: str, mac: str):
     return ref, dados
 
 
+def _obter_chave_wifi(db, uid: str, mac_formatado: str) -> str | None:
+    """Busca a chave AES-256 na coleção canônica do usuário (compatível com o app Android)
+    com fallback na coleção legada dispositivos_segredos."""
+    try:
+        user_key = db.collection("usuarios").document(uid).collection("chaves_dispositivos").document(mac_formatado).get()
+        if user_key.exists:
+            d = user_key.to_dict() or {}
+            chave = d.get("chave") or d.get("chave_wifi")
+            if chave:
+                return chave
+    except Exception:
+        pass
+    try:
+        sec_snap = db.collection("dispositivos_segredos").document(mac_formatado).get()
+        if sec_snap.exists:
+            return (sec_snap.to_dict() or {}).get("chave_wifi")
+    except Exception:
+        pass
+    return None
+
+
+def _salvar_chave_wifi(db, uid: str, mac_formatado: str, chave_b64: str, agora: str) -> None:
+    db.collection("usuarios").document(uid).collection("chaves_dispositivos").document(mac_formatado).set({
+        "chave": chave_b64,
+        "atualizado_em": agora,
+    })
+    db.collection("dispositivos_segredos").document(mac_formatado).set({
+        "chave_wifi": chave_b64,
+        "atualizada_em": agora,
+    })
+
+
 def _sincronizar_vinculos_usuario(db, uid: str):
     ref_u = db.collection("usuarios").document(uid)
     macs = [
         d.to_dict().get("mac")
         for d in db.collection("dispositivos").where(filter=filtro("owner_uid", uid)).stream()
     ]
-    ref_u.set({"dispositivosVinculados": [m for m in macs if m]}, merge=True)
+    ref_u.set({"dispositivos": [m for m in macs if m]}, merge=True)
 
 
 def _limpar_pareamentos_antigos(db):
@@ -145,14 +178,30 @@ def parear_por_codigo(dados: DispositivoParearIn, u=Depends(usuario_atual), db=D
         LimitadorFalhas.registrar_falha(u["uid"])
         raise erro(400, "codigo_sem_mac", "Registro de pareamento corrompido.")
 
-    # 3. Conflito: não permite transferir aparelho já vinculado a qualquer conta
+    # 3. Transferência limpa se o dispositivo já pertencia a outra conta (contrato firmware v2.10.0)
     ref_disp = db.collection("dispositivos").document(mac)
     snap_disp = ref_disp.get()
     if snap_disp.exists:
-        LimitadorFalhas.registrar_falha(u["uid"])
-        raise erro(409, "dispositivo_ja_vinculado", "Este dispositivo já está vinculado a uma conta.")
+        antigo_uid = (snap_disp.to_dict() or {}).get("owner_uid")
+        if antigo_uid and antigo_uid != u["uid"]:
+            try:
+                db.collection("usuarios").document(antigo_uid).collection("chaves_dispositivos").document(mac).delete()
+            except Exception:
+                pass
+            try:
+                ref_antigo = db.collection("usuarios").document(antigo_uid)
+                snap_antigo = ref_antigo.get()
+                if snap_antigo.exists:
+                    d_ant = snap_antigo.to_dict() or {}
+                    novos_disp = [m for m in (d_ant.get("dispositivos") or []) if m != mac]
+                    novos_vinc = [m for m in (d_ant.get("dispositivosVinculados") or []) if m != mac]
+                    ref_antigo.set({"dispositivos": novos_disp, "dispositivosVinculados": novos_vinc}, merge=True)
+            except Exception:
+                pass
 
-    # 3b. Se recebida chave_wifi (Base64 de 32 bytes), valida e armazena em dispositivos_segredos
+    agora = agora_iso()
+
+    # 3b. Se recebida chave_wifi (Base64 de 32 bytes), valida e armazena em chaves_dispositivos + dispositivos_segredos
     chave_bytes = None
     if dados.chave_wifi:
         try:
@@ -160,15 +209,12 @@ def parear_por_codigo(dados: DispositivoParearIn, u=Depends(usuario_atual), db=D
         except ValueError as ve:
             LimitadorFalhas.registrar_falha(u["uid"])
             raise erro(422, "chave_wifi_invalida", str(ve))
-        db.collection("dispositivos_segredos").document(mac).set({
-            "chave_wifi": dados.chave_wifi,
-            "atualizada_em": agora_iso(),
-        })
+        _salvar_chave_wifi(db, u["uid"], mac, dados.chave_wifi, agora)
 
     # Sucesso na validação: limpa contador de falhas
     LimitadorFalhas.resetar(u["uid"])
 
-    # 4. Criação do documento do dispositivo vinculado à conta
+    # 4. Recriação limpa do documento do dispositivo (sem merge) com pareado_em ISO UTC
     nome_disp = dados.nome or "ESP32 - C.A.S.A."
 
     redes_salvas = []
@@ -196,8 +242,10 @@ def parear_por_codigo(dados: DispositivoParearIn, u=Depends(usuario_atual), db=D
         "modo": "casa",
         "volume": 70,
         "nome": nome_disp,
-        "criado_em": agora_iso(),
+        "pareado_em": agora,
+        "criado_em": agora,
         "wifi_versao": wifi_versao,
+        "wifi_versao_aplicada": -1,
         "wifi_redes": redes_salvas,
     }
     ref_disp.set(doc_disp)
@@ -209,6 +257,7 @@ def parear_por_codigo(dados: DispositivoParearIn, u=Depends(usuario_atual), db=D
         pass
 
     _sincronizar_vinculos_usuario(db, u["uid"])
+    rtdb_disparar_flag(mac)
     notificar(db, u["uid"], "pareamento", "Dispositivo Conectado", f"{nome_disp} pareado com sucesso.")
 
     # Limpeza em segundo plano de códigos expirados
@@ -241,17 +290,27 @@ def configurar(mac: str, dados: DispositivoUpdate, u=Depends(usuario_atual), db=
         raise erro(422, "modo_invalido", "O modo deve ser 'casa' ou 'escola'.")
 
     if campos:
-        # volume e nome não exigem bump de config_versao
+        # volume e nome não exigem bump de config_versao, mas disparam flag no RTDB
         ref.update(campos)
+        rtdb_disparar_flag(mac.replace("-", ":").upper())
     return _publico(ref.get().to_dict())
 
 
 @router.delete("/dispositivos/{mac}", status_code=204, summary="Desconecta/exclui um dispositivo")
 def remover(mac: str, u=Depends(usuario_atual), db=Depends(get_db)):
-    ref, _ = _meu(db, u["uid"], mac)
-    # Deleta o documento dispositivos/{mac}. A chave em dispositivos_segredos/{mac} é preservada.
+    mac_formatado = mac.replace("-", ":").upper()
+    ref, _ = _meu(db, u["uid"], mac_formatado)
     ref.delete()
+    try:
+        db.collection("usuarios").document(u["uid"]).collection("chaves_dispositivos").document(mac_formatado).delete()
+    except Exception:
+        pass
+    try:
+        db.collection("dispositivos_segredos").document(mac_formatado).delete()
+    except Exception:
+        pass
     _sincronizar_vinculos_usuario(db, u["uid"])
+    rtdb_remover_controle(mac_formatado)
 
 
 # ───────────── Wi-Fi Remoto (Múltiplas Redes com AES-256-GCM) ─────────────
@@ -264,8 +323,7 @@ def obter_wifi(mac: str, u=Depends(usuario_atual), db=Depends(get_db)):
     mac_formatado = mac.replace("-", ":").upper()
     _, disp = _meu(db, u["uid"], mac_formatado)
 
-    sec_snap = db.collection("dispositivos_segredos").document(mac_formatado).get()
-    remoto_disponivel = sec_snap.exists and bool((sec_snap.to_dict() or {}).get("chave_wifi"))
+    remoto_disponivel = bool(_obter_chave_wifi(db, u["uid"], mac_formatado))
 
     wifi_versao = int(disp.get("wifi_versao") or 0)
     wifi_versao_aplicada = int(disp.get("wifi_versao_aplicada") if disp.get("wifi_versao_aplicada") is not None else -1)
@@ -311,13 +369,13 @@ def atualizar_wifi(mac: str, dados: WifiConfigIn, u=Depends(usuario_atual), db=D
             raise erro(422, "ssid_repetido", f"O SSID '{ssid_limpo}' aparece mais de uma vez na lista.")
         ssids_vistos.add(ssid_limpo)
 
-    # 2. Verificação de chave de criptografia salva no servidor
-    sec_snap = db.collection("dispositivos_segredos").document(mac_formatado).get()
-    if not sec_snap.exists or not (sec_snap.to_dict() or {}).get("chave_wifi"):
+    # 2. Verificação de chave de criptografia salva no servidor (usuário ou segredos)
+    chave_b64 = _obter_chave_wifi(db, u["uid"], mac_formatado)
+    if not chave_b64:
         raise erro(409, "sem_chave_wifi", "Reconfigure o Wi-Fi pelo Bluetooth para habilitar a edição remota.")
 
     try:
-        chave_bytes = validar_chave_wifi_b64(sec_snap.to_dict()["chave_wifi"])
+        chave_bytes = validar_chave_wifi_b64(chave_b64)
     except ValueError as ve:
         raise erro(409, "chave_wifi_corrompida", f"Chave de criptografia inválida: {ve}")
 
@@ -353,6 +411,7 @@ def atualizar_wifi(mac: str, dados: WifiConfigIn, u=Depends(usuario_atual), db=D
         "wifi_redes": novas_redes,
         "wifi_versao": Increment(1),
     })
+    rtdb_disparar_flag(mac_formatado)
 
     return {"mensagem": "Redes Wi-Fi gravadas com sucesso. Aguardando o aparelho aplicar as credenciais."}
 
@@ -370,17 +429,15 @@ def atualizar_chave_wifi(mac: str, dados: WifiChaveIn, u=Depends(usuario_atual),
     except ValueError as ve:
         raise erro(422, "chave_invalida", str(ve))
 
-    # Atualiza a chave secreta
-    db.collection("dispositivos_segredos").document(mac_formatado).set({
-        "chave_wifi": dados.chave_wifi,
-        "atualizada_em": agora_iso(),
-    })
+    # Atualiza a chave secreta em ambos os caminhos
+    _salvar_chave_wifi(db, u["uid"], mac_formatado, dados.chave_wifi, agora_iso())
 
     # Limpa as redes antigas e incrementa a versão
     ref.update({
         "wifi_redes": [],
         "wifi_versao": Increment(1),
     })
+    rtdb_disparar_flag(mac_formatado)
 
     return {"mensagem": "Chave Wi-Fi atualizada. Cadastre novamente as redes reservas desejadas."}
 
@@ -408,137 +465,42 @@ class SincronizacaoFirebaseIn(BaseModel):
     controle: dict = Field(default_factory=dict)
 
 
-RTDB_CONTROLE_URL = "https://projeto-casa-f4a05-default-rtdb.firebaseio.com/dispositivo/controle.json"
-
-
-def notificar_realtime_db(ts: int | None = None) -> int:
-    if ts is None:
-        ts = int(time.time())
-    payload = json.dumps({"atualizar": True, "timestamp": ts}).encode("utf-8")
-    req = urllib.request.Request(RTDB_CONTROLE_URL, data=payload, method="PUT")
-    req.add_header("Content-Type", "application/json")
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status
-    except Exception as exc:
-        print(f"[RTDB] Aviso ao notificar Realtime Database: {exc}")
-        return 500
-
-
-@router.post("/dispositivos/sincronizar-firebase", summary="Sincroniza arquivos em Base64 no Firestore e aciona gatilho no Realtime Database")
+@router.post("/dispositivos/sincronizar-firebase", summary="Dispara atualização dos dispositivos do usuário (e grava arquivos_esp apenas em modo desenvolvedor)")
 @router.post("/dispositivo/sincronizar-firebase", include_in_schema=False)
 def sincronizar_firebase(
     dados: SincronizacaoFirebaseIn | None = None,
     usuario: dict = Depends(usuario_atual),
     db=Depends(get_db),
 ):
-    """Grava as mídias em Base64 no Cloud Firestore (coleção 'arquivos_esp') e aciona a flag
-    'atualizar = true' no Firebase Realtime Database.
-    Suporta o modo desenvolvedor para teste físico do hardware sem necessidade de pareamento ativo.
-    """
     if dados is None:
         dados = SincronizacaoFirebaseIn()
 
     uid = usuario["uid"]
-    arquivos_para_salvar: dict[str, str] = dict(dados.arquivos)
     salvos = []
 
-    # 1. Se arquivos foram passados diretamente no payload, salvá-los no Firestore
-    for doc_id, b64_str in arquivos_para_salvar.items():
-        if not doc_id or not b64_str:
-            continue
-        try:
-            db.collection("arquivos_esp").document(doc_id).set({"b64": b64_str})
-            salvos.append(doc_id)
-        except Exception as e:
-            print(f"[Firestore] Erro ao gravar doc '{doc_id}' em arquivos_esp: {e}")
+    # Grava em arquivos_esp apenas quando explicitamente em modo desenvolvedor
+    if dados.modo_desenvolvedor and dados.arquivos:
+        for doc_id, b64_str in dados.arquivos.items():
+            if not doc_id or not b64_str:
+                continue
+            try:
+                db.collection("arquivos_esp").document(doc_id).set({"b64": b64_str})
+                salvos.append(doc_id)
+            except Exception as e:
+                print(f"[Firestore] Erro ao gravar doc '{doc_id}' em arquivos_esp: {e}")
 
-    # 2. Se nenhum arquivo foi enviado pelo payload, extrair das categorias cadastradas do usuário
-    if not salvos:
-        cats = [
-            c.to_dict()
-            for c in db.collection("categorias").where("owner_uid", "==", uid).stream()
-        ]
-        cats.sort(key=lambda x: x.get("ordem", 0))
-
-        for c_idx, cat in enumerate(cats[:3]):
-            cat_id = cat.get("id") or cat.get("uid")
-            cat_num = c_idx + 1
-
-            cat_img_id = cat.get("imagem_id")
-            if cat_img_id:
-                try:
-                    caminho_img = storage.caminho_midia(cat_img_id, uid)
-                    if caminho_img.exists():
-                        b64_img = base64.b64encode(caminho_img.read_bytes()).decode("utf-8")
-                        db.collection("arquivos_esp").document(f"cat{cat_num}_foto").set({"b64": b64_img})
-                        salvos.append(f"cat{cat_num}_foto")
-                except Exception:
-                    pass
-
-            cat_aud_id = cat.get("audio_id")
-            if cat_aud_id:
-                try:
-                    caminho_aud = storage.caminho_midia(cat_aud_id, uid)
-                    if caminho_aud.exists():
-                        b64_aud = base64.b64encode(caminho_aud.read_bytes()).decode("utf-8")
-                        db.collection("arquivos_esp").document(f"cat{cat_num}_som").set({"b64": b64_aud})
-                        salvos.append(f"cat{cat_num}_som")
-                except Exception:
-                    pass
-
-            if cat_id:
-                botoes = [
-                    b.to_dict()
-                    for b in db.collection("categorias").document(cat_id).collection("botoes").stream()
-                ]
-                botoes.sort(key=lambda x: x.get("ordem", 0))
-                for b_idx, btn in enumerate(botoes[:5]):
-                    btn_num = b_idx + 1
-                    b_img_id = btn.get("imagem_id")
-                    if b_img_id:
-                        try:
-                            caminho_img = storage.caminho_midia(b_img_id, uid)
-                            if caminho_img.exists():
-                                b64_img = base64.b64encode(caminho_img.read_bytes()).decode("utf-8")
-                                db.collection("arquivos_esp").document(f"cat{cat_num}_foto{btn_num}").set({"b64": b64_img})
-                                salvos.append(f"cat{cat_num}_foto{btn_num}")
-                                if cat_num == 1:
-                                    db.collection("arquivos_esp").document(f"foto{btn_num}").set({"b64": b64_img})
-                                    salvos.append(f"foto{btn_num}")
-                        except Exception:
-                            pass
-
-                    b_aud_id = btn.get("audio_id")
-                    if b_aud_id:
-                        try:
-                            caminho_aud = storage.caminho_midia(b_aud_id, uid)
-                            if caminho_aud.exists():
-                                b64_aud = base64.b64encode(caminho_aud.read_bytes()).decode("utf-8")
-                                db.collection("arquivos_esp").document(f"cat{cat_num}_som{btn_num}").set({"b64": b64_aud})
-                                salvos.append(f"cat{cat_num}_som{btn_num}")
-                                if cat_num == 1:
-                                    db.collection("arquivos_esp").document(f"som{btn_num}").set({"b64": b64_aud})
-                                    salvos.append(f"som{btn_num}")
-                        except Exception:
-                            pass
-
-    # 3. Disparar gatilho no Realtime Database (https://.../dispositivo/controle.json)
-    ts = dados.controle.get("timestamp") if dados.controle else int(time.time())
-    rtdb_status = notificar_realtime_db(ts)
-
-    # 4. Atualizar registro de dispositivos do usuário
+    # Incrementa config_versao e dispara /dispositivo/controle/{MAC} por dispositivo (nunca no nó global)
     try:
-        bump_dispositivos(uid, db)
+        bump_dispositivos(db, uid)
     except Exception:
         pass
 
+    ts = int(time.time())
     return {
         "ok": True,
-        "mensagem": "Sincronização enviada para o Firebase e Realtime Database notificado.",
+        "mensagem": "Sincronização concluída e dispositivos notificados.",
         "arquivos_sincronizados": salvos,
         "total_arquivos": len(salvos),
-        "rtdb_status": rtdb_status,
         "modo_desenvolvedor": dados.modo_desenvolvedor,
         "timestamp": ts,
     }

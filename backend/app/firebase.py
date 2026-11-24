@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 import firebase_admin
-from firebase_admin import auth, credentials, firestore
+from firebase_admin import auth, credentials, db as rtdb, firestore
 
 from .config import settings
 
@@ -33,7 +33,37 @@ def _resolver_credencial():
 def _init() -> None:
     if firebase_admin._apps:
         return
-    firebase_admin.initialize_app(_resolver_credencial())
+    options = {}
+    if (settings.firebase_database_url or "").strip():
+        options["databaseURL"] = settings.firebase_database_url.strip()
+    firebase_admin.initialize_app(_resolver_credencial(), options or None)
+
+
+def rtdb_disparar_flag(mac: str) -> None:
+    """Aciona /dispositivo/controle/{MAC} no Realtime Database (tolerante se RTDB não estiver configurado)."""
+    mac_norm = (mac or "").strip().upper()
+    if not mac_norm or not (settings.firebase_database_url or "").strip():
+        return
+    try:
+        _init()
+        rtdb.reference(f"dispositivo/controle/{mac_norm}").set({
+            "atualizar": True,
+            "timestamp": {".sv": "timestamp"},
+        })
+    except Exception:
+        pass
+
+
+def rtdb_remover_controle(mac: str) -> None:
+    """Remove o nó /dispositivo/controle/{MAC} no Realtime Database ao desvincular."""
+    mac_norm = (mac or "").strip().upper()
+    if not mac_norm or not (settings.firebase_database_url or "").strip():
+        return
+    try:
+        _init()
+        rtdb.reference(f"dispositivo/controle/{mac_norm}").delete()
+    except Exception:
+        pass
 
 
 class EmailJaExiste(Exception):

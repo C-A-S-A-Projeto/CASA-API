@@ -3,6 +3,7 @@ Persistência e versionamento sincronizados com o firmware v7 do ESP32.
 Garante que categorias e botões sempre possuam imagem (240x240 JPEG baseline)
 para evitar tela preta nos displays TFT do aparelho.
 """
+import hashlib
 import uuid
 
 from fastapi import APIRouter, Depends
@@ -11,7 +12,7 @@ from .. import storage
 from ..config import settings
 from ..deps import erro, get_db, usuario_atual
 from ..schemas import BotaoIn, BotaoUpdate, CategoriaIn, OrdemIn
-from ..util import agora_iso, bump_dispositivos, liberar_midias, slugify
+from ..util import agora_iso, bump_dispositivos, filtro, liberar_midias, slugify
 
 router = APIRouter(tags=["Categorias e botões"])
 
@@ -33,15 +34,50 @@ def _todas(db, uid):
     return sorted(itens, key=lambda c: c.get("ordem", 0))
 
 
-def _garantir_imagem(db, uid: str, texto: str, cor: str | None, imagem_id: str | None) -> tuple[str, str]:
-    """Se a imagem não for informada, gera automaticamente imagem JPEG Baseline 240x240 com o texto."""
+def _fastpath_midia(db, m: dict | None) -> tuple[str, str, int]:
+    """Retorna (sha256, arquivo, total_blocos) para fast-path do firmware ESP32 v2.10.0."""
+    if not m:
+        return "", "", 0
+    sha = m.get("sha256") or ""
+    arq = m.get("arquivo") or ""
+    blocos = int(m.get("total_blocos") or 0)
+    if blocos <= 0 and arq:
+        try:
+            arq_snap = db.collection("arquivos_midia").document(arq).get()
+            if arq_snap.exists:
+                blocos = int((arq_snap.to_dict() or {}).get("total_blocos") or 0)
+        except Exception:
+            pass
+    if blocos <= 0 and m.get("tamanho"):
+        blocos = storage.calcular_total_blocos(int(m["tamanho"]))
+    return sha, arq, blocos
+
+
+def _garantir_imagem(db, uid: str, texto: str, cor: str | None, imagem_id: str | None) -> tuple[str, str, str, str, int]:
+    """Retorna (imagem_id, nome_original, sha256, arquivo, total_blocos).
+    Se a imagem não for informada, gera JPEG Baseline 240x240 com deduplicação por SHA-256."""
     if imagem_id:
         img_meta = _midia(db, uid, imagem_id, "imagem")
-        return imagem_id, (img_meta["nome_original"] if img_meta else "imagem.jpg")
+        sha, arq, blocos = _fastpath_midia(db, img_meta)
+        nome = (img_meta.get("nome_original") or arq or "imagem.jpg") if img_meta else "imagem.jpg"
+        return imagem_id, nome, sha, arq, blocos
 
     img_bytes = storage.gerar_imagem_padrao(texto, cor or "#5F7DE3")
+    sha_calc = hashlib.sha256(img_bytes).hexdigest()
+    total_blocos = storage.calcular_total_blocos(len(img_bytes))
+
+    # Reaproveita imagem padrão idêntica já existente por SHA-256
+    try:
+        for snap_ex in db.collection("usuarios").document(uid).collection("midias").where(filter=filtro("sha256", sha_calc)).stream():
+            m_ex = snap_ex.to_dict() or {}
+            if m_ex.get("tipo") == "imagem" and m_ex.get("arquivo"):
+                sha, arq, blocos = _fastpath_midia(db, m_ex)
+                return snap_ex.id, (m_ex.get("nome_original") or arq), sha, arq, (blocos or total_blocos)
+    except Exception:
+        pass
+
     nome_disco, sha = storage.salvar(img_bytes, ".jpg", db=db)
-    mid_id = uuid.uuid4().hex[:16]
+    mid_id = "img_" + uuid.uuid4().hex[:16]
     nome_original = f"padrao_{slugify(texto)}.jpg"
     meta = {
         "tipo": "imagem",
@@ -50,10 +86,11 @@ def _garantir_imagem(db, uid: str, texto: str, cor: str | None, imagem_id: str |
         "mime": "image/jpeg",
         "tamanho": len(img_bytes),
         "sha256": sha,
+        "total_blocos": total_blocos,
         "criado_em": agora_iso(),
     }
     db.collection("usuarios").document(uid).collection("midias").document(mid_id).set(meta)
-    return mid_id, nome_original
+    return mid_id, nome_original, sha, nome_disco, total_blocos
 
 
 @router.get("/categorias")
@@ -73,9 +110,9 @@ def criar(dados: CategoriaIn, u=Depends(usuario_atual), db=Depends(get_db)):
         raise erro(409, "categoria_duplicada", "Já existe uma categoria com esse nome.")
 
     ref = _col(db, u["uid"]).document(uuid.uuid4().hex[:12])
-    # Garante imagem_id (requisito do firmware v7 para evitar tela preta)
-    img_id, img_nome = _garantir_imagem(db, u["uid"], dados.nome, dados.cor, dados.imagem_id)
+    img_id, img_nome, img_sha, img_arq, img_blocos = _garantir_imagem(db, u["uid"], dados.nome, dados.cor, dados.imagem_id)
     aud = _midia(db, u["uid"], dados.audio_id, "audio")
+    aud_sha, aud_arq, aud_blocos = _fastpath_midia(db, aud)
 
     doc = {
         "nome": dados.nome,
@@ -84,8 +121,14 @@ def criar(dados: CategoriaIn, u=Depends(usuario_atual), db=Depends(get_db)):
         "ordem": len(existentes),
         "imagem_id": img_id,
         "imagem": dados.imagem or img_nome,
+        "imagem_sha": img_sha,
+        "imagem_arquivo": img_arq,
+        "imagem_blocos": img_blocos,
         "audio_id": dados.audio_id,
-        "audio": dados.audio or (aud["nome_original"] if aud else None),
+        "audio": dados.audio or (aud.get("nome_original") or aud.get("arquivo") if aud else None),
+        "audio_sha": aud_sha,
+        "audio_arquivo": aud_arq,
+        "audio_blocos": aud_blocos,
         "tipo_audio": dados.tipo_audio,
         "emoji": dados.emoji,
         "botoes": [],
@@ -108,15 +151,24 @@ def renomear(cid: str, dados: CategoriaIn, u=Depends(usuario_atual), db=Depends(
     if "tipo_audio" in dados.model_fields_set:
         campos["tipo_audio"] = dados.tipo_audio
     if "imagem_id" in dados.model_fields_set:
-        img_id, img_nome = _garantir_imagem(db, u["uid"], dados.nome, dados.cor or cat.get("cor"), dados.imagem_id)
+        img_id, img_nome, img_sha, img_arq, img_blocos = _garantir_imagem(
+            db, u["uid"], dados.nome, dados.cor or cat.get("cor"), dados.imagem_id
+        )
         campos["imagem_id"] = img_id
         campos["imagem"] = dados.imagem or img_nome
+        campos["imagem_sha"] = img_sha
+        campos["imagem_arquivo"] = img_arq
+        campos["imagem_blocos"] = img_blocos
     elif "imagem" in dados.model_fields_set:
         campos["imagem"] = dados.imagem
     if "audio_id" in dados.model_fields_set:
         campos["audio_id"] = dados.audio_id
         aud = _midia(db, u["uid"], dados.audio_id, "audio")
-        campos["audio"] = dados.audio or (aud["nome_original"] if aud else None)
+        aud_sha, aud_arq, aud_blocos = _fastpath_midia(db, aud)
+        campos["audio"] = dados.audio or ((aud.get("nome_original") or aud.get("arquivo")) if aud else None)
+        campos["audio_sha"] = aud_sha
+        campos["audio_arquivo"] = aud_arq
+        campos["audio_blocos"] = aud_blocos
     elif "audio" in dados.model_fields_set:
         campos["audio"] = dados.audio
 
@@ -160,9 +212,10 @@ def criar_botao(cid: str, dados: BotaoIn, u=Depends(usuario_atual), db=Depends(g
     if any(b.get("rotulo", "").strip().lower() == rotulo_limpo.lower() for b in botoes):
         raise erro(409, "botao_duplicado", f"Já existe uma ação com o nome '{rotulo_limpo}' nesta categoria.")
 
-    # Se botão não possui imagem mas possui áudio ou rótulo, gera JPEG 240x240 padrão
-    img_id, img_nome = _garantir_imagem(db, u["uid"], rotulo_limpo, cat.get("cor"), dados.imagem_id)
+    # Se botão não possui imagem, gera JPEG 240x240 padrão com deduplicação e fast-path
+    img_id, img_nome, img_sha, img_arq, img_blocos = _garantir_imagem(db, u["uid"], rotulo_limpo, cat.get("cor"), dados.imagem_id)
     aud = _midia(db, u["uid"], dados.audio_id, "audio")
+    aud_sha, aud_arq, aud_blocos = _fastpath_midia(db, aud)
 
     botao = {
         "id": uuid.uuid4().hex[:12],
@@ -170,8 +223,14 @@ def criar_botao(cid: str, dados: BotaoIn, u=Depends(usuario_atual), db=Depends(g
         "significado": dados.significado or rotulo_limpo,
         "imagem_id": img_id,
         "imagem": dados.imagem or img_nome,
+        "imagem_sha": img_sha,
+        "imagem_arquivo": img_arq,
+        "imagem_blocos": img_blocos,
         "audio_id": dados.audio_id,
-        "audio": dados.audio or (aud["nome_original"] if aud else None),
+        "audio": dados.audio or ((aud.get("nome_original") or aud.get("arquivo")) if aud else None),
+        "audio_sha": aud_sha,
+        "audio_arquivo": aud_arq,
+        "audio_blocos": aud_blocos,
         "tipo_audio": dados.tipo_audio,
         "ordem": dados.ordem if dados.ordem is not None else len(botoes),
     }
@@ -203,24 +262,37 @@ def editar_botao(cid: str, bid: str, dados: BotaoUpdate, u=Depends(usuario_atual
     if "imagem_id" in campos:
         if campos["imagem_id"]:
             m = _midia(db, u["uid"], campos["imagem_id"], "imagem")
+            img_sha, img_arq, img_blocos = _fastpath_midia(db, m)
             b["imagem_id"] = campos["imagem_id"]
-            b["imagem"] = campos.get("imagem") or (m["nome_original"] if m else "imagem.jpg")
+            b["imagem"] = campos.get("imagem") or ((m.get("nome_original") or img_arq) if m else "imagem.jpg")
+            b["imagem_sha"] = img_sha
+            b["imagem_arquivo"] = img_arq
+            b["imagem_blocos"] = img_blocos
         else:
-            # Gerar imagem padrão se removeu a existente
-            img_id, img_nome = _garantir_imagem(db, u["uid"], b["rotulo"], cat.get("cor"), None)
+            img_id, img_nome, img_sha, img_arq, img_blocos = _garantir_imagem(db, u["uid"], b["rotulo"], cat.get("cor"), None)
             b["imagem_id"] = img_id
             b["imagem"] = img_nome
+            b["imagem_sha"] = img_sha
+            b["imagem_arquivo"] = img_arq
+            b["imagem_blocos"] = img_blocos
     elif "imagem" in campos:
         b["imagem"] = campos["imagem"]
 
     if "audio_id" in campos:
         if campos["audio_id"]:
             m = _midia(db, u["uid"], campos["audio_id"], "audio")
+            aud_sha, aud_arq, aud_blocos = _fastpath_midia(db, m)
             b["audio_id"] = campos["audio_id"]
-            b["audio"] = campos.get("audio") or (m["nome_original"] if m else "audio.mp3")
+            b["audio"] = campos.get("audio") or ((m.get("nome_original") or aud_arq) if m else "audio.mp3")
+            b["audio_sha"] = aud_sha
+            b["audio_arquivo"] = aud_arq
+            b["audio_blocos"] = aud_blocos
         else:
             b["audio_id"] = None
             b["audio"] = None
+            b["audio_sha"] = ""
+            b["audio_arquivo"] = ""
+            b["audio_blocos"] = 0
     elif "audio" in campos:
         b["audio"] = campos["audio"]
 
