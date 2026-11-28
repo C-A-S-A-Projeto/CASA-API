@@ -80,16 +80,30 @@ async def preview_audio(dados: TTSPreviewIn):
 
 @router.post("/gerar", status_code=201, dependencies=[Depends(Limitador(20, 60))], summary="Gera áudio MP3 humanizado e salva como mídia do usuário")
 async def gerar_e_salvar_audio(dados: TTSGerarIn, u=Depends(usuario_atual), db=Depends(get_db)):
+    import hashlib
+    from ..util import filtro
+
     if len(list(_col_midias(db, u["uid"]).stream())) >= settings.max_midias_por_usuario:
         raise erro(409, "limite_midias", f"Limite de {settings.max_midias_por_usuario} arquivos atingido.")
 
     audio_bytes = await _sintetizar_audio(dados.texto, dados.voz)
+    sha_calc = hashlib.sha256(audio_bytes).hexdigest()
+    total_blocos = storage.calcular_total_blocos(len(audio_bytes))
+
+    # Deduplicação por SHA-256 (evita blocos duplicados no Firestore)
+    try:
+        for snap_ex in _col_midias(db, u["uid"]).where(filter=filtro("sha256", sha_calc)).stream():
+            m_ex = snap_ex.to_dict() or {}
+            if m_ex.get("tipo") == "audio" and m_ex.get("arquivo"):
+                return {"id": snap_ex.id, **{k: v for k, v in m_ex.items() if k != "arquivo"}}
+    except Exception:
+        pass
 
     nome_disco, sha = storage.salvar(audio_bytes, ".mp3", db=db)
     nome_limpo = (dados.nome or dados.texto[:30]).strip().replace("/", "_").replace("\\", "_")
     nome_original = f"{nome_limpo}_tts.mp3"
 
-    mid = uuid.uuid4().hex[:16]
+    mid = "aud_" + uuid.uuid4().hex[:16]
     meta = {
         "tipo": "audio",
         "nome_original": nome_original,
@@ -97,6 +111,7 @@ async def gerar_e_salvar_audio(dados: TTSGerarIn, u=Depends(usuario_atual), db=D
         "mime": "audio/mpeg",
         "tamanho": len(audio_bytes),
         "sha256": sha,
+        "total_blocos": total_blocos,
         "criado_em": agora_iso(),
         "origem": "tts_neural",
         "voz": dados.voz,

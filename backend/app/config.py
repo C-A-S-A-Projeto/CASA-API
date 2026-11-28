@@ -9,8 +9,8 @@ class Settings(BaseSettings):
     require_email_verified: bool = True
     max_categorias: int = 3
     max_botoes_por_categoria: int = 5
-    bateria_baixa_pct: int = 20
-    device_offline_minutos: int = 12
+    bateria_baixa_pct: int = 25
+    device_offline_minutos: int = 8
     timezone: str = "America/Sao_Paulo"
 
     # Segredo usado no hash dos códigos de e-mail. TROQUE em produção (openssl rand -hex 32)

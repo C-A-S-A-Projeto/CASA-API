@@ -43,12 +43,14 @@ def detectar_audio(dados: bytes) -> tuple[str, str] | None:
         return "audio/ogg", ".ogg"
     if len(dados) >= 4 and dados[:4] == b"\x1a\x45\xdf\xa3":
         return "audio/webm", ".webm"
+    if len(dados) >= 12 and dados[4:8] == b"ftyp":
+        return "audio/mp4", ".m4a"
     return None
 
 
 def converter_audio_se_necessario(dados: bytes, ext_original: str) -> tuple[bytes, str, str]:
-    """Converte webm/ogg para MP3 se enviado do navegador, ou comprime se exceder 500 KB."""
-    precisa_converter = ext_original in (".ogg", ".webm") or len(dados) > MAX_AUDIO_BYTES
+    """Converte webm/ogg/m4a para MP3 com ganho DSP leve, ou comprime se exceder 500 KB."""
+    precisa_converter = ext_original in (".ogg", ".webm", ".m4a") or len(dados) > MAX_AUDIO_BYTES
 
     if not precisa_converter:
         mime = "audio/wav" if ext_original == ".wav" else "audio/mpeg"
@@ -61,6 +63,7 @@ def converter_audio_se_necessario(dados: bytes, ext_original: str) -> tuple[byte
                 ffmpeg_bin,
                 "-y",
                 "-i", "pipe:0",
+                "-af", "volume=1.8,acompressor=threshold=-12dB:ratio=3:attack=10:release=120:makeup=2dB,alimiter=limit=0.95",
                 "-ac", "1",             # mono
                 "-ar", "22050",         # 22.05 kHz
                 "-b:a", "64k",          # 64 kbps MP3
@@ -74,7 +77,7 @@ def converter_audio_se_necessario(dados: bytes, ext_original: str) -> tuple[byte
         except Exception:
             pass
 
-    if ext_original in (".ogg", ".webm"):
+    if ext_original in (".ogg", ".webm", ".m4a"):
         raise erro(415, "formato_audio", "O áudio enviado precisa de conversão para MP3 ou WAV. Certifique-se de que o ffmpeg está instalado no servidor.")
     raise erro(413, "audio_muito_grande", f"O arquivo de áudio excede o limite de 500 KB do ESP32 ({len(dados)} bytes).")
 

@@ -12,7 +12,6 @@ from app.security import (
     decifrar_senha_wifi,
     validar_chave_wifi_b64,
 )
-from app.util import agora_iso
 from tests.fakes import FakeAuth, FakeFirestore
 
 
@@ -99,11 +98,11 @@ def test_pareamento_com_chave_e_conflito(ctx):
     # Código temporário deve ter sido apagado
     assert ("pareamentos", "123456") not in db.data
 
-    # 3. Tentativa de parear mesmo MAC já vinculado -> 409
-    db.data[("pareamentos", "654321")] = {"mac": mac, "firmware": "v2.7.0"}
-    r409 = c.post("/dispositivos/parear", json={"codigo": "654321"}, headers=H("u2"))
-    assert r409.status_code == 409
-    assert r409.json()["codigo"] == "dispositivo_ja_vinculado"
+    # 3. Transferência limpa ao parear mesmo MAC em outra conta (contrato v2.10.0)
+    db.data[("pareamentos", "654321")] = {"mac": mac, "firmware": "v2.10.0"}
+    r_transf = c.post("/dispositivos/parear", json={"codigo": "654321"}, headers=H("u2"))
+    assert r_transf.status_code == 201
+    assert db.data[("dispositivos", mac)]["owner_uid"] == "u2"
 
 
 # ───────────── Teste 3: Isolamento e Erro 404 para Outro Usuário ─────────────
@@ -256,32 +255,32 @@ def test_delete_dispositivo_preserva_segredo(ctx):
     del_r = c.delete(f"/dispositivos/{mac}", headers=H("u1"))
     assert del_r.status_code == 204
 
-    # Dispositivo foi apagado, mas chave_wifi foi mantida
+    # Dispositivo e segredos foram apagados com segurança no desvínculo
     assert ("dispositivos", mac) not in db.data
-    assert ("dispositivos_segredos", mac) in db.data
+    assert ("dispositivos_segredos", mac) not in db.data
 
 
-# ───────────── Teste 7: Status Online com TTL de 12 Minutos ─────────────
-def test_online_ttl_12_minutos(ctx):
+# ───────────── Teste 7: Status Online com TTL de 8 Minutos (alinhado ao Kotlin) ─────────────
+def test_online_ttl_8_minutos(ctx):
     c, db, _ = ctx
     mac = "AA:BB:CC:DD:EE:06"
     agora = datetime.now(timezone.utc)
 
-    # 1. Sincronizado há 11 minutos -> ONLINE
-    sync_11m = (agora - timedelta(minutes=11)).isoformat().replace("+00:00", "Z")
+    # 1. Sincronizado há 7 minutos -> ONLINE
+    sync_7m = (agora - timedelta(minutes=7)).isoformat().replace("+00:00", "Z")
     db.data[("dispositivos", mac)] = {
         "mac": mac,
         "owner_uid": "u1",
         "nome": "ESP32",
-        "ultima_sincronizacao": sync_11m,
+        "ultima_sincronizacao": sync_7m,
     }
     r = c.get("/dispositivos", headers=H("u1"))
     assert r.status_code == 200
     assert r.json()[0]["online"] is True
 
-    # 2. Sincronizado há 13 minutos -> OFFLINE
-    sync_13m = (agora - timedelta(minutes=13)).isoformat().replace("+00:00", "Z")
-    db.data[("dispositivos", mac)]["ultima_sincronizacao"] = sync_13m
+    # 2. Sincronizado há 9 minutos -> OFFLINE
+    sync_9m = (agora - timedelta(minutes=9)).isoformat().replace("+00:00", "Z")
+    db.data[("dispositivos", mac)]["ultima_sincronizacao"] = sync_9m
     r2 = c.get("/dispositivos", headers=H("u1"))
     assert r2.status_code == 200
     assert r2.json()[0]["online"] is False

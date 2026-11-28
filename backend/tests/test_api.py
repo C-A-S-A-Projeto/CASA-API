@@ -1,5 +1,4 @@
 import io
-import os
 from datetime import datetime, timedelta, timezone
 from PIL import Image
 import pytest
@@ -258,7 +257,7 @@ def test_acionamentos_esp32_e_historico(ctx):
 
 def test_excluir_conta_apaga_tudo(ctx):
     c, db, fb = ctx
-    cid = c.post("/categorias", json={"nome": "Casa"}, headers=H()).json()["id"]
+    c.post("/categorias", json={"nome": "Casa"}, headers=H())
     db.data[("pareamentos", "123456")] = {"mac": "AA:BB:CC:DD:EE:FF", "criado_em": agora_iso()}
     c.post("/dispositivos/parear", json={"codigo": "123456"}, headers=H())
     c.get("/me", headers=H())
@@ -309,9 +308,15 @@ def test_notificacoes_pareamento_e_preferencia(ctx):
     db.data[("pareamentos", "123456")] = {"mac": "11:22:33:44:55:66", "criado_em": agora_iso()}
     c.post("/dispositivos/parear", json={"codigo": "123456", "nome": "Meu ESP"}, headers=H())
     n = c.get("/notificacoes", headers=H()).json()
-    assert n["nao_lidas"] == 1 and n["itens"][0]["titulo"] == "Dispositivo Conectado"
+    titulos = [item["titulo"] for item in n["itens"]]
+    assert n["nao_lidas"] == 1
+    assert "Dispositivo Conectado" in titulos
+    assert n["tem_alerta_hardware"] is True
     assert c.post("/notificacoes/lidas", headers=H()).status_code == 200
     assert c.get("/notificacoes", headers=H()).json()["nao_lidas"] == 0
+    # Exclusão individual de notificação salva
+    salva = next(item for item in n["itens"] if not item.get("persistente"))
+    assert c.delete(f"/notificacoes/{salva['id']}", headers=H()).status_code == 204
 
 
 def test_online_ordenacao_url_e_exportacao(ctx):
@@ -374,11 +379,12 @@ def test_excluir_botao_e_categoria_libera_arquivos(ctx):
     # Como a categoria não tinha imagem, uma imagem padrão 240x240 foi gerada (1 arquivo)
     assert len(list(storage.RAIZ.iterdir())) == 1
 
-    def novo(rotulo):
-        a = c.post("/midias", files={"arquivo": ("a.wav", _wav(), "audio/wav")}, headers=H()).json()["id"]
+    def novo(rotulo, seed):
+        wav = _wav() + bytes([seed])
+        a = c.post("/midias", files={"arquivo": ("a.wav", wav, "audio/wav")}, headers=H()).json()["id"]
         return c.post(f"/categorias/{cid}/botoes", json={"rotulo": rotulo, "audio_id": a}, headers=H()).json()
-    b1, b2 = novo("Água"), novo("TV")
-    assert len(list(storage.RAIZ.iterdir())) == 5  # 1 imagem da categoria + 2 áudios + 2 imagens padrão dos botões
+    b1, b2 = novo("Água", 1), novo("TV", 2)
+    assert len(list(storage.RAIZ.iterdir())) == 5  # 1 imagem da categoria + 2 áudios distintos + 2 imagens padrão dos botões
 
     assert c.delete(f"/categorias/{cid}/botoes/{b1['id']}", headers=H()).status_code == 204
     assert len(list(storage.RAIZ.iterdir())) == 3  # áudio e imagem padrão do botão 1 apagados
@@ -407,7 +413,7 @@ def test_perfil_usa_o_nome_informado_no_cadastro(ctx, monkeypatch):
 def test_sincronizar_firebase_modo_desenvolvedor(ctx, monkeypatch):
     c, db, _ = ctx
     from app.routers import dispositivos
-    monkeypatch.setattr(dispositivos, "notificar_realtime_db", lambda ts=None: 200)
+    monkeypatch.setattr(dispositivos, "bump_dispositivos", lambda db_arg, uid: None)
 
     payload = {
         "modo_desenvolvedor": True,
@@ -426,6 +432,53 @@ def test_sincronizar_firebase_modo_desenvolvedor(ctx, monkeypatch):
     assert data["ok"] is True
     assert "foto1" in data["arquivos_sincronizados"]
     assert "som1" in data["arquivos_sincronizados"]
-    assert data["rtdb_status"] == 200
     assert data["modo_desenvolvedor"] is True
+
+
+def test_alinhamento_kotlin_perfil_unicidade_global_e_analytics_v2(ctx):
+    c, db, _ = ctx
+
+    # 1. Perfil persiste alto_contraste, feedback_sonoro, audio_cues e fotoUrl
+    p = c.patch(
+        "/me",
+        json={
+            "alto_contraste": True,
+            "feedback_sonoro": False,
+            "audio_cues": False,
+            "fotoUrl": "data:image/jpeg;base64,/9j/4AAQ",
+        },
+        headers=H(),
+    )
+    assert p.status_code == 200
+    body_p = p.json()
+    assert body_p["alto_contraste"] is True
+    assert body_p["feedback_sonoro"] is False
+    assert body_p["fotoUrl"].startswith("data:image/jpeg")
+
+    # 2. Unicidade global de botões entre categorias
+    c1 = c.post("/categorias", json={"nome": "Casa", "ordem": 0}, headers=H()).json()["id"]
+    c2 = c.post("/categorias", json={"nome": "Desejos", "ordem": 1}, headers=H()).json()["id"]
+    b1 = c.post(f"/categorias/{c1}/botoes", json={"rotulo": "Banheiro", "isPredefined": True}, headers=H())
+    assert b1.status_code == 201
+    dup_global = c.post(f"/categorias/{c2}/botoes", json={"rotulo": "banheiro"}, headers=H())
+    assert dup_global.status_code == 409
+    assert dup_global.json()["codigo"] == "botao_duplicado"
+
+    # 3. Analytics v2 (urgência >= 3 em <= 120s, turnos, hardware vs app) + eventos individuais em /historico
+    bid = b1.json()["id"]
+    for _ in range(3):
+        assert c.post("/historico/acionamentos", json={"botao_id": bid}, headers=H()).status_code == 201
+
+    hist = c.get("/historico?periodo=todos", headers=H()).json()
+    assert len(hist["eventos"]) == 3
+    assert hist["eventos"][0]["origem"] == "app"
+
+    des = c.get("/desempenho?periodo=dia", headers=H()).json()
+    assert des["total"] == 3
+    assert des["alerta_urgencia"] is not None
+    assert des["alerta_urgencia"]["quantidade_seguida"] == 3
+    assert des["diversidade_vocabulario"] == 1
+    assert len(des["por_turno"]) == 4
+    assert des["uso_hardware"]["app"] == 3
+    assert des["uso_hardware"]["dispositivo"] == 0
 

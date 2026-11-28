@@ -101,8 +101,30 @@ def listar(busca: str | None = None, u=Depends(usuario_atual), db=Depends(get_db
     return itens
 
 
+def _normalizar_rotulo(texto: str) -> str:
+    import unicodedata
+    s = unicodedata.normalize("NFKD", (texto or "").strip().lower()).encode("ascii", "ignore").decode()
+    return " ".join(s.split())
+
+
+def _verificar_unicidade_global_botao(db, uid: str, rotulo: str, ignorar_bid: str | None = None) -> None:
+    alvo = _normalizar_rotulo(rotulo)
+    if not alvo:
+        return
+    for c in _todas(db, uid):
+        for b in c.get("botoes", []):
+            if ignorar_bid and b.get("id") == ignorar_bid:
+                continue
+            if _normalizar_rotulo(b.get("rotulo", "")) == alvo:
+                raise erro(
+                    409,
+                    "botao_duplicado",
+                    f"O botão '{rotulo}' já está vinculado à categoria '{c.get('nome', 'outra')}'. Não é permitido repetir botões entre categorias.",
+                )
+
+
 @router.post("/categorias", status_code=201)
-def criar(dados: CategoriaIn, u=Depends(usuario_atual), db=Depends(get_db)):
+def criar(dados: CategoriaIn, adiar_sync: bool = False, u=Depends(usuario_atual), db=Depends(get_db)):
     existentes = _todas(db, u["uid"])
     if len(existentes) >= settings.max_categorias:
         raise erro(409, "limite_categorias", f"Você pode ter no máximo {settings.max_categorias} categorias.")
@@ -118,7 +140,7 @@ def criar(dados: CategoriaIn, u=Depends(usuario_atual), db=Depends(get_db)):
         "nome": dados.nome,
         "slug": slugify(dados.nome),
         "cor": dados.cor,
-        "ordem": len(existentes),
+        "ordem": dados.ordem if dados.ordem is not None else len(existentes),
         "imagem_id": img_id,
         "imagem": dados.imagem or img_nome,
         "imagem_sha": img_sha,
@@ -134,18 +156,21 @@ def criar(dados: CategoriaIn, u=Depends(usuario_atual), db=Depends(get_db)):
         "botoes": [],
     }
     ref.set(doc)
-    bump_dispositivos(db, u["uid"])
+    if not adiar_sync:
+        bump_dispositivos(db, u["uid"])
     return {"id": ref.id, **doc}
 
 
 @router.patch("/categorias/{cid}")
-def renomear(cid: str, dados: CategoriaIn, u=Depends(usuario_atual), db=Depends(get_db)):
+def renomear(cid: str, dados: CategoriaIn, adiar_sync: bool = False, u=Depends(usuario_atual), db=Depends(get_db)):
     ref, cat = _carregar(db, u["uid"], cid)
     if any(c["id"] != cid and c["nome"].lower() == dados.nome.lower() for c in _todas(db, u["uid"])):
         raise erro(409, "categoria_duplicada", "Já existe uma categoria com esse nome.")
     campos = {"nome": dados.nome, "slug": slugify(dados.nome)}
     if "cor" in dados.model_fields_set:
         campos["cor"] = dados.cor
+    if "ordem" in dados.model_fields_set and dados.ordem is not None:
+        campos["ordem"] = dados.ordem
     if "emoji" in dados.model_fields_set:
         campos["emoji"] = dados.emoji
     if "tipo_audio" in dados.model_fields_set:
@@ -173,12 +198,13 @@ def renomear(cid: str, dados: CategoriaIn, u=Depends(usuario_atual), db=Depends(
         campos["audio"] = dados.audio
 
     ref.update(campos)
-    bump_dispositivos(db, u["uid"])
+    if not adiar_sync:
+        bump_dispositivos(db, u["uid"])
     return {"id": cid, **ref.get().to_dict()}
 
 
 @router.delete("/categorias/{cid}", status_code=204)
-def excluir(cid: str, u=Depends(usuario_atual), db=Depends(get_db)):
+def excluir(cid: str, adiar_sync: bool = False, u=Depends(usuario_atual), db=Depends(get_db)):
     ref, cat = _carregar(db, u["uid"], cid)
     midias = {m for b in cat.get("botoes", []) for m in (b.get("imagem_id"), b.get("audio_id")) if m}
     if cat.get("imagem_id"):
@@ -186,7 +212,8 @@ def excluir(cid: str, u=Depends(usuario_atual), db=Depends(get_db)):
     if cat.get("audio_id"):
         midias.add(cat["audio_id"])
     ref.delete()
-    bump_dispositivos(db, u["uid"])
+    if not adiar_sync:
+        bump_dispositivos(db, u["uid"])
     liberar_midias(db, u["uid"], midias)
 
 
@@ -203,14 +230,13 @@ def _midia(db, uid: str, mid: str | None, tipo: str) -> dict | None:
 
 
 @router.post("/categorias/{cid}/botoes", status_code=201)
-def criar_botao(cid: str, dados: BotaoIn, u=Depends(usuario_atual), db=Depends(get_db)):
+def criar_botao(cid: str, dados: BotaoIn, adiar_sync: bool = False, u=Depends(usuario_atual), db=Depends(get_db)):
     ref, cat = _carregar(db, u["uid"], cid)
     botoes = cat.get("botoes", [])
     if len(botoes) >= settings.max_botoes_por_categoria:
         raise erro(409, "limite_botoes", f"Cada categoria comporta no máximo {settings.max_botoes_por_categoria} botões.")
     rotulo_limpo = dados.rotulo.strip()
-    if any(b.get("rotulo", "").strip().lower() == rotulo_limpo.lower() for b in botoes):
-        raise erro(409, "botao_duplicado", f"Já existe uma ação com o nome '{rotulo_limpo}' nesta categoria.")
+    _verificar_unicidade_global_botao(db, u["uid"], rotulo_limpo)
 
     # Se botão não possui imagem, gera JPEG 240x240 padrão com deduplicação e fast-path
     img_id, img_nome, img_sha, img_arq, img_blocos = _garantir_imagem(db, u["uid"], rotulo_limpo, cat.get("cor"), dados.imagem_id)
@@ -233,14 +259,17 @@ def criar_botao(cid: str, dados: BotaoIn, u=Depends(usuario_atual), db=Depends(g
         "audio_blocos": aud_blocos,
         "tipo_audio": dados.tipo_audio,
         "ordem": dados.ordem if dados.ordem is not None else len(botoes),
+        "isPredefined": bool(dados.isPredefined) if dados.isPredefined is not None else False,
+        "isCustom": bool(dados.isCustom) if dados.isCustom is not None else (not bool(dados.isPredefined)),
     }
     ref.update({"botoes": botoes + [botao]})
-    bump_dispositivos(db, u["uid"])
+    if not adiar_sync:
+        bump_dispositivos(db, u["uid"])
     return botao
 
 
 @router.patch("/categorias/{cid}/botoes/{bid}")
-def editar_botao(cid: str, bid: str, dados: BotaoUpdate, u=Depends(usuario_atual), db=Depends(get_db)):
+def editar_botao(cid: str, bid: str, dados: BotaoUpdate, adiar_sync: bool = False, u=Depends(usuario_atual), db=Depends(get_db)):
     ref, cat = _carregar(db, u["uid"], cid)
     botoes = cat.get("botoes", [])
     b = next((x for x in botoes if x["id"] == bid), None)
@@ -251,13 +280,16 @@ def editar_botao(cid: str, bid: str, dados: BotaoUpdate, u=Depends(usuario_atual
         if not campos["rotulo"] or not campos["rotulo"].strip():
             raise erro(422, "validacao", "O rótulo não pode ser vazio.")
         novo_rotulo = " ".join(campos["rotulo"].split())
-        if any(x["id"] != bid and x.get("rotulo", "").strip().lower() == novo_rotulo.lower() for x in botoes):
-            raise erro(409, "botao_duplicado", f"Já existe uma ação com o nome '{novo_rotulo}' nesta categoria.")
+        _verificar_unicidade_global_botao(db, u["uid"], novo_rotulo, ignorar_bid=bid)
         b["rotulo"] = novo_rotulo
     if "significado" in campos:
         b["significado"] = campos["significado"]
     if "ordem" in campos:
         b["ordem"] = campos["ordem"]
+    if "isPredefined" in campos and campos["isPredefined"] is not None:
+        b["isPredefined"] = bool(campos["isPredefined"])
+    if "isCustom" in campos and campos["isCustom"] is not None:
+        b["isCustom"] = bool(campos["isCustom"])
 
     if "imagem_id" in campos:
         if campos["imagem_id"]:
@@ -300,19 +332,21 @@ def editar_botao(cid: str, bid: str, dados: BotaoUpdate, u=Depends(usuario_atual
         b["tipo_audio"] = campos["tipo_audio"]
 
     ref.update({"botoes": botoes})
-    bump_dispositivos(db, u["uid"])
+    if not adiar_sync:
+        bump_dispositivos(db, u["uid"])
     return b
 
 
 @router.delete("/categorias/{cid}/botoes/{bid}", status_code=204)
-def excluir_botao(cid: str, bid: str, u=Depends(usuario_atual), db=Depends(get_db)):
+def excluir_botao(cid: str, bid: str, adiar_sync: bool = False, u=Depends(usuario_atual), db=Depends(get_db)):
     ref, cat = _carregar(db, u["uid"], cid)
     restantes = [b for b in cat.get("botoes", []) if b["id"] != bid]
     if len(restantes) == len(cat.get("botoes", [])):
         raise erro(404, "nao_encontrado", "Botão não encontrado.")
     removido = next(b for b in cat["botoes"] if b["id"] == bid)
     ref.update({"botoes": restantes})
-    bump_dispositivos(db, u["uid"])
+    if not adiar_sync:
+        bump_dispositivos(db, u["uid"])
     liberar_midias(db, u["uid"], {m for m in (removido.get("imagem_id"), removido.get("audio_id")) if m})
 
 
@@ -322,22 +356,24 @@ def _ordem_valida(atuais: list[str], novos: list[str], nome: str):
 
 
 @router.put("/categorias/ordem", summary="Reordena as categorias (envie todos os ids na nova ordem)")
-def ordenar_categorias(dados: OrdemIn, u=Depends(usuario_atual), db=Depends(get_db)):
+def ordenar_categorias(dados: OrdemIn, adiar_sync: bool = False, u=Depends(usuario_atual), db=Depends(get_db)):
     cats = _todas(db, u["uid"])
     _ordem_valida([c["id"] for c in cats], dados.ids, "categorias")
     for pos, cid in enumerate(dados.ids):
         _col(db, u["uid"]).document(cid).update({"ordem": pos})
-    bump_dispositivos(db, u["uid"])
+    if not adiar_sync:
+        bump_dispositivos(db, u["uid"])
     return _todas(db, u["uid"])
 
 
 @router.put("/categorias/{cid}/botoes/ordem", summary="Reordena os botões de uma categoria")
-def ordenar_botoes(cid: str, dados: OrdemIn, u=Depends(usuario_atual), db=Depends(get_db)):
+def ordenar_botoes(cid: str, dados: OrdemIn, adiar_sync: bool = False, u=Depends(usuario_atual), db=Depends(get_db)):
     ref, cat = _carregar(db, u["uid"], cid)
     botoes = cat.get("botoes", [])
     _ordem_valida([b["id"] for b in botoes], dados.ids, "botões")
     por_id = {b["id"]: b for b in botoes}
     novos = [{**por_id[i], "ordem": pos} for pos, i in enumerate(dados.ids)]
     ref.update({"botoes": novos})
-    bump_dispositivos(db, u["uid"])
+    if not adiar_sync:
+        bump_dispositivos(db, u["uid"])
     return novos

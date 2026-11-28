@@ -1,7 +1,6 @@
 import re
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
-from .config import settings
 
 _MAC = re.compile(r"^([0-9A-Fa-f]{2}[:\-]?){5}[0-9A-Fa-f]{2}$")
 
@@ -11,6 +10,12 @@ class PerfilIn(BaseModel):
     notificacoes_ativas: bool | None = None
     modo_escuro: bool | None = None
     tamanho_fonte: int | None = Field(default=None, ge=8, le=20)
+    alto_contraste: bool | None = None
+    feedback_sonoro: bool | None = None
+    audio_cues: bool | None = None
+    fotoUrl: str | None = Field(default=None, max_length=1000)
+    avatarUrl: str | None = Field(default=None, max_length=1000)
+    foto_id: str | None = Field(default=None, max_length=120)
 
 
 class BotaoIn(BaseModel):
@@ -22,6 +27,8 @@ class BotaoIn(BaseModel):
     audio_id: str | None = None
     audio: str | None = None
     tipo_audio: str | None = None
+    isPredefined: bool | None = None
+    isCustom: bool | None = None
 
 
 class BotaoUpdate(BaseModel):
@@ -33,11 +40,14 @@ class BotaoUpdate(BaseModel):
     audio_id: str | None = None
     audio: str | None = None
     tipo_audio: str | None = None
+    isPredefined: bool | None = None
+    isCustom: bool | None = None
 
 
 class CategoriaIn(BaseModel):
     nome: str = Field(min_length=1, max_length=60)
     cor: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
+    ordem: int | None = Field(default=None, ge=0, le=2)
     imagem_id: str | None = None
     imagem: str | None = None
     audio_id: str | None = None

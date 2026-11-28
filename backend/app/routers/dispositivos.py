@@ -2,18 +2,13 @@
 O ESP32 v7 sincroniza diretamente com o Cloud Firestore via REST (login anônimo).
 A API gerencia vínculo (owner_uid), versionamento de prancha e credenciais Wi-Fi cifradas com AES-256-GCM.
 """
-import base64
 from datetime import datetime, timedelta, timezone
-import json
 import time
-import urllib.error
-import urllib.request
 
 from fastapi import APIRouter, Depends
 from google.cloud.firestore import Increment
 from pydantic import BaseModel, Field
 
-from .. import storage
 from ..config import settings
 from ..deps import LimitadorFalhas, erro, get_db, usuario_atual
 from ..firebase import rtdb_disparar_flag, rtdb_remover_controle
@@ -127,7 +122,8 @@ def _sincronizar_vinculos_usuario(db, uid: str):
         d.to_dict().get("mac")
         for d in db.collection("dispositivos").where(filter=filtro("owner_uid", uid)).stream()
     ]
-    ref_u.set({"dispositivos": [m for m in macs if m]}, merge=True)
+    limpos = [m for m in macs if m]
+    ref_u.set({"dispositivos": limpos, "dispositivosVinculados": limpos}, merge=True)
 
 
 def _limpar_pareamentos_antigos(db):
@@ -220,13 +216,17 @@ def parear_por_codigo(dados: DispositivoParearIn, u=Depends(usuario_atual), db=D
     redes_salvas = []
     wifi_versao = 0
     if dados.redes_reservas and chave_bytes:
+        ssids_vistos = set()
         for item in dados.redes_reservas:
             ssid_limpo = item.ssid.strip()
-            if not ssid_limpo:
+            if not ssid_limpo or ssid_limpo in ssids_vistos:
                 continue
+            ssids_vistos.add(ssid_limpo)
             if item.aberta or not item.senha:
                 cifrada = ""
             else:
+                if not (8 <= len(item.senha) <= 63):
+                    raise erro(422, "senha_invalida", f"A senha da rede '{ssid_limpo}' deve ter entre 8 e 63 caracteres.")
                 cifrada = cifrar_senha_wifi(item.senha, chave_bytes)
             redes_salvas.append({
                 "ssid": ssid_limpo,
@@ -258,7 +258,7 @@ def parear_por_codigo(dados: DispositivoParearIn, u=Depends(usuario_atual), db=D
 
     _sincronizar_vinculos_usuario(db, u["uid"])
     rtdb_disparar_flag(mac)
-    notificar(db, u["uid"], "pareamento", "Dispositivo Conectado", f"{nome_disp} pareado com sucesso.")
+    notificar(db, u["uid"], "pareamento", "Dispositivo Conectado", f"{nome_disp} pareado com sucesso.", dispositivo_id=mac)
 
     # Limpeza em segundo plano de códigos expirados
     _limpar_pareamentos_antigos(db)
@@ -299,7 +299,8 @@ def configurar(mac: str, dados: DispositivoUpdate, u=Depends(usuario_atual), db=
 @router.delete("/dispositivos/{mac}", status_code=204, summary="Desconecta/exclui um dispositivo")
 def remover(mac: str, u=Depends(usuario_atual), db=Depends(get_db)):
     mac_formatado = mac.replace("-", ":").upper()
-    ref, _ = _meu(db, u["uid"], mac_formatado)
+    ref, disp = _meu(db, u["uid"], mac_formatado)
+    nome_disp = disp.get("nome") or f"ESP32 ({mac_formatado[-5:]})"
     ref.delete()
     try:
         db.collection("usuarios").document(u["uid"]).collection("chaves_dispositivos").document(mac_formatado).delete()
@@ -311,6 +312,7 @@ def remover(mac: str, u=Depends(usuario_atual), db=Depends(get_db)):
         pass
     _sincronizar_vinculos_usuario(db, u["uid"])
     rtdb_remover_controle(mac_formatado)
+    notificar(db, u["uid"], "desvinculacao", "Dispositivo Desvinculado", f"{nome_disp} foi removido da sua conta.", dispositivo_id=mac_formatado)
 
 
 # ───────────── Wi-Fi Remoto (Múltiplas Redes com AES-256-GCM) ─────────────
@@ -329,7 +331,7 @@ def obter_wifi(mac: str, u=Depends(usuario_atual), db=Depends(get_db)):
     wifi_versao_aplicada = int(disp.get("wifi_versao_aplicada") if disp.get("wifi_versao_aplicada") is not None else -1)
     status = disp.get("wifi_status") or "sem_chave"
     ssid_atual = disp.get("ssid")
-    aplicada = (wifi_versao > 0) and (wifi_versao_aplicada == wifi_versao)
+    aplicada = (wifi_versao > 0) and (wifi_versao_aplicada == wifi_versao) and (status.strip().lower() == "ok")
 
     wifi_redes = disp.get("wifi_redes") or []
     redes_out = [
@@ -412,6 +414,8 @@ def atualizar_wifi(mac: str, dados: WifiConfigIn, u=Depends(usuario_atual), db=D
         "wifi_versao": Increment(1),
     })
     rtdb_disparar_flag(mac_formatado)
+    nome_disp = disp.get("nome") or f"ESP32 ({mac_formatado[-5:]})"
+    notificar(db, u["uid"], "wifi_pendente", "Wi-Fi Atualizado", f"Novas credenciais enviadas para {nome_disp}.", dispositivo_id=mac_formatado)
 
     return {"mensagem": "Redes Wi-Fi gravadas com sucesso. Aguardando o aparelho aplicar as credenciais."}
 
@@ -494,6 +498,12 @@ def sincronizar_firebase(
         bump_dispositivos(db, uid)
     except Exception:
         pass
+
+    if not dados.modo_desenvolvedor:
+        try:
+            notificar(db, uid, "sincronizacao", "Sincronização Iniciada", "As alterações foram enviadas ao dispositivo C.A.S.A.")
+        except Exception:
+            pass
 
     ts = int(time.time())
     return {

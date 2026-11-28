@@ -31,19 +31,23 @@ def bump_dispositivos(db, uid: str) -> None:
             rtdb_disparar_flag(mac)
 
 
-def notificar(db, uid: str, tipo: str, titulo: str, mensagem: str) -> None:
+def notificar(db, uid: str, tipo: str, titulo: str, mensagem: str, dispositivo_id: str | None = None) -> None:
     """Cria uma notificação (respeitando a preferência 'notificacoes_ativas' do usuário)."""
     user = db.collection("usuarios").document(uid)
     snap = user.get()
     if snap.exists and not snap.to_dict().get("notificacoes_ativas", True):
         return
-    user.collection("notificacoes").document(uuid.uuid4().hex[:12]).set({
+    doc = {
         "tipo": tipo,
         "titulo": titulo,
         "mensagem": mensagem,
         "lida": False,
         "criada_em": agora_iso(),
-    })
+        "data": int(datetime.now(timezone.utc).timestamp() * 1000),
+    }
+    if dispositivo_id:
+        doc["dispositivoId"] = dispositivo_id
+    user.collection("notificacoes").document(uuid.uuid4().hex[:12]).set(doc)
 
 
 def liberar_midias(db, uid: str, candidatas: set[str]) -> None:

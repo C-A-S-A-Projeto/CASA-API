@@ -7,7 +7,14 @@ from ..util import agora_iso
 
 router = APIRouter(prefix="/me", tags=["Perfil"])
 
-PADRAO = {"notificacoes_ativas": True, "modo_escuro": False, "tamanho_fonte": 10}
+PADRAO = {
+    "notificacoes_ativas": True,
+    "modo_escuro": False,
+    "tamanho_fonte": 10,
+    "alto_contraste": False,
+    "feedback_sonoro": True,
+    "audio_cues": True,
+}
 
 
 @router.get("", summary="Retorna o perfil; cria o documento no 1º acesso (use logo após o login)")
@@ -68,8 +75,17 @@ def exportar(u: dict = Depends(usuario_atual), db=Depends(get_db)):
 def excluir(u: dict = Depends(usuario_atual), db=Depends(get_db), fb=Depends(get_auth)):
     uid = u["uid"]
     from ..util import filtro
+    from ..firebase import rtdb_remover_controle
     for d in db.collection("dispositivos").where(filter=filtro("owner_uid", uid)).stream():
+        dados_d = d.to_dict() or {}
+        mac = (dados_d.get("mac") or d.id or "").strip().upper()
         d.reference.delete()
+        if mac and mac != "DEV-MODE":
+            try:
+                db.collection("dispositivos_segredos").document(mac).delete()
+            except Exception:
+                pass
+            rtdb_remover_controle(mac)
     from .. import storage
     for m in db.collection("usuarios").document(uid).collection("midias").stream():
         storage.remover(m.to_dict()["arquivo"], db=db)

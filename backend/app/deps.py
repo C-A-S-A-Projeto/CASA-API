@@ -3,7 +3,6 @@ from collections import defaultdict, deque
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from google.cloud.firestore_v1.base_query import FieldFilter
 
 from . import firebase
 from .config import settings
