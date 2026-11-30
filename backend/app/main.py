@@ -20,7 +20,6 @@ app = FastAPI(lifespan=lifespan, title="C.A.S.A. API", version="2.0.0",
 app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in settings.cors_origins.split(",")],
                    allow_methods=["*"], allow_headers=["*"])
 
-asdasdasddsdas
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
     caminho = request.url.path
