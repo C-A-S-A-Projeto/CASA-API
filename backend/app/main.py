@@ -50,4 +50,4 @@ for r in (auth.router, midias.router, perfil.router, categorias.router, disposit
 
 @app.get("/saude", tags=["Sistema"])
 def saude():
-    return {"status": "teste 30/11/2026 16:15"}
+    return {"status": "ok👍"}
